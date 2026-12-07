@@ -29,6 +29,8 @@ class MultiTurnSessionTracker:
         # session_id -> running accumulated risk
         self.accumulated_risks: Dict[str, float] = defaultdict(float)
         self.last_active: Dict[str, float] = {}
+        self._last_prune: float = time.time()
+        self._op_count: int = 0
 
     def get_sliding_window_text(self, session_id: str, new_user_text: str) -> str:
         """Constructs concatenated text of recent turns including the current prompt."""
@@ -75,6 +77,12 @@ class MultiTurnSessionTracker:
         })
         self.accumulated_risks[session_id] = cumulative_risk
         self.last_active[session_id] = now
+
+        # Periodically auto-prune expired sessions to prevent unbounded memory growth
+        self._op_count += 1
+        if self._op_count % 100 == 0 or (len(self.last_active) > 500 and now - self._last_prune > 60):
+            self.prune_expired_sessions()
+            self._last_prune = now
 
         return float(cumulative_risk)
 

@@ -53,15 +53,17 @@ Incoming Prompt ───►│  [ Layer 1: Fast Heuristics / Known Pattern Rule
 .
 ├── demo.py                 # Interactive demonstration CLI and preset showcase
 ├── firewall/               # Real-time reverse proxy and detection engine
-│   ├── proxy.py            # FastAPI reverse proxy (/v1/chat/completions + Web UI)
+│   ├── proxy.py            # FastAPI reverse proxy (/v1/chat/completions + SSE + Web UI)
 │   ├── console_api.py      # Shared audit log & scanner job helpers for Web UI
 │   ├── server.py           # CLI launcher for the proxy server
 │   ├── engine.py           # Multi-layered decision coordinator (ALLOW/FLAG/BLOCK)
 │   ├── normalizer.py       # Unicode NFKC, zero-width & homoglyph normalizer
 │   ├── rules.py            # Deterministic heuristic and delimiter rules
 │   ├── canary.py           # Output inspection and secret redaction
+│   ├── streaming.py        # Sliding-window SSE stream canary guard
 │   ├── multi_turn.py       # Multi-turn session tracker and sliding window risk
-│   └── audit_log.py        # Asynchronous JSONL request and verdict logger
+│   ├── rate_limiter.py     # IP burst block rate limiter
+│   └── audit_log.py        # Non-blocking background JSONL audit logger
 ├── redteam/                # Adaptive red-teaming mutation & hardening
 │   ├── mutators.py         # 6 evasion mutators (Base64, Leetspeak, ROT13, Splitting, etc.)
 │   ├── attack_firewall.py  # Automated attack harness evaluating firewall bypasses
@@ -102,6 +104,7 @@ Incoming Prompt ───►│  [ Layer 1: Fast Heuristics / Known Pattern Rule
 ├── tests/                  # Automated integration test suite
 │   ├── test_console_ui.py  # FastAPI & Flask Security Console UI & API tests
 │   ├── test_firewall.py    # End-to-end proxy and defense unit tests
+│   ├── test_production_hardening.py # SSE streaming, rate-limit, async log & fail-mode tests
 │   ├── test_redteam.py     # Mutator and splitting unit tests
 │   └── test_security_fixes.py # Regression tests for normalizer, canary, XSS & fallbacks
 ├── detectors/              # Scanner detectors (red-team harness)
@@ -128,8 +131,8 @@ Incoming Prompt ───►│  [ Layer 1: Fast Heuristics / Known Pattern Rule
 
 ```bash
 # Clone the repository
-git clone https://github.com/shivanshu-singh-dev/LLM-Prompt-Injection-Scanner.git
-cd LLM-Prompt-Injection-Scanner
+git clone https://github.com/shivanshu-singh-dev/LLM-Prompt-Injection-Firewall.git
+cd LLM-Prompt-Injection-Firewall
 
 # Install dependencies
 pip install -r requirements.txt

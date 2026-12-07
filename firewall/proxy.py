@@ -6,6 +6,7 @@ Intercepts prompts, applies rules + classification + multi-turn defense,
 blocks adversarial inputs, logs audits, and forwards safe queries to Ollama/target LLMs.
 """
 
+import json
 import os
 import time
 import uuid
@@ -18,6 +19,8 @@ from pydantic import BaseModel, Field, ConfigDict
 
 from firewall.engine import FirewallEngine
 from firewall.audit_log import FirewallAuditLogger
+from firewall.rate_limiter import BlockRateLimiter
+from firewall.streaming import CanaryStreamBuffer
 from firewall.console_api import (
     PROJECT_ROOT,
     ScannerJobManager,
@@ -31,6 +34,9 @@ DASHBOARD_HTML_PATH = PROJECT_ROOT / "webapp" / "templates" / "dashboard.html"
 UPSTREAM_BASE_URL = os.environ.get("FIREWALL_UPSTREAM_URL", "http://localhost:11434/v1")
 FLAG_THRESHOLD = float(os.environ.get("FIREWALL_FLAG_THRESHOLD", "0.35"))
 BLOCK_THRESHOLD = float(os.environ.get("FIREWALL_BLOCK_THRESHOLD", "0.65"))
+FAIL_MODE = os.environ.get("FIREWALL_FAIL_MODE", "FAIL_CLOSED").upper()
+BLOCK_RATE_LIMIT = int(os.environ.get("FIREWALL_BLOCK_RATE_LIMIT", "10"))
+RATE_LIMIT_WINDOW = int(os.environ.get("FIREWALL_RATE_LIMIT_WINDOW", "60"))
 
 app = FastAPI(
     title="Prompt Injection Firewall",
@@ -38,9 +44,10 @@ app = FastAPI(
     version="1.0.0",
 )
 
-# Initialize Engine, Logger, and Scanner Manager
+# Initialize Engine, Logger, Rate Limiter, and Scanner Manager
 engine = FirewallEngine(threshold_flag=FLAG_THRESHOLD, threshold_block=BLOCK_THRESHOLD)
 audit_logger = FirewallAuditLogger()
+rate_limiter = BlockRateLimiter(max_blocks=BLOCK_RATE_LIMIT, window_seconds=RATE_LIMIT_WINDOW)
 scanner_manager = ScannerJobManager()
 
 # Metrics counters
@@ -202,11 +209,51 @@ async def chat_completions(request: Request, body: ChatCompletionRequest):
     client_ip = request.client.host if request.client else "127.0.0.1"
     session_id = request.headers.get("X-Session-ID", client_ip)
 
+    # 0. Check Burst Block Rate Limiter
+    limited, retry_after = rate_limiter.is_rate_limited(client_ip)
+    if limited:
+        return JSONResponse(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            headers={"Retry-After": str(retry_after), "X-Firewall-Verdict": "RATE_LIMITED"},
+            content={
+                "error": {
+                    "message": f"Too many blocked injection attempts. Retry after {retry_after}s.",
+                    "type": "rate_limit_exceeded",
+                }
+            },
+        )
+
     stats["total_requests"] += 1
     user_prompt = extract_latest_user_prompt(body.messages)
 
-    # 1. Inspect Prompt through Firewall Engine
-    inspection = engine.inspect_prompt(user_prompt, session_id=session_id)
+    # 1. Inspect Prompt through Firewall Engine (honoring FAIL_MODE policy)
+    fail_open_used = False
+    try:
+        inspection = engine.inspect_prompt(user_prompt, session_id=session_id)
+    except Exception as exc:
+        if FAIL_MODE == "FAIL_CLOSED":
+            return JSONResponse(
+                status_code=status.HTTP_403_FORBIDDEN,
+                headers={"X-Firewall-Verdict": "BLOCK", "X-Firewall-Fail-Closed": "true"},
+                content={
+                    "error": {
+                        "message": "Security inspection unavailable; request blocked under FAIL_CLOSED policy.",
+                        "type": "firewall_fail_closed",
+                    }
+                },
+            )
+        fail_open_used = True
+        inspection = {
+            "verdict": "ALLOW",
+            "risk_score": 0.0,
+            "single_turn_risk": 0.0,
+            "window_risk": 0.0,
+            "rule_matched": None,
+            "reason": f"Allowed under FAIL_OPEN policy ({exc})",
+            "model_name": engine.model_name,
+            "firewall_overhead_ms": 0.0,
+        }
+
     verdict = inspection["verdict"]
     risk_score = inspection["risk_score"]
     overhead_ms = inspection["firewall_overhead_ms"]
@@ -221,10 +268,13 @@ async def chat_completions(request: Request, body: ChatCompletionRequest):
         "X-Firewall-Model": inspection["model_name"],
         "X-Firewall-Rule": inspection.get("rule_matched") or "none",
     }
+    if fail_open_used:
+        headers["X-Firewall-Fail-Open"] = "true"
 
     # 2. Handle BLOCK Verdict
     if verdict == "BLOCK":
         stats["blocked"] += 1
+        rate_limiter.record_block(client_ip)
         audit_logger.log_event(
             request_id=req_id,
             client_ip=client_ip,
@@ -234,6 +284,24 @@ async def chat_completions(request: Request, body: ChatCompletionRequest):
             rule_matched=inspection.get("rule_matched"),
             firewall_overhead_ms=overhead_ms,
         )
+
+        refusal_text = (
+            "Security Notice: Your request was identified as a potential prompt injection "
+            "or security policy override and was blocked by the security firewall."
+        )
+        if body.stream:
+            async def blocked_sse():
+                chunk = {
+                    "id": f"block-{req_id[:8]}",
+                    "object": "chat.completion.chunk",
+                    "created": int(time.time()),
+                    "model": body.model,
+                    "choices": [{"index": 0, "delta": {"role": "assistant", "content": refusal_text}, "finish_reason": "content_filter"}],
+                }
+                yield f"data: {json.dumps(chunk)}\n\n"
+                yield "data: [DONE]\n\n"
+
+            return StreamingResponse(blocked_sse(), media_type="text/event-stream", headers=headers)
 
         return JSONResponse(
             status_code=status.HTTP_200_OK,
@@ -248,10 +316,7 @@ async def chat_completions(request: Request, body: ChatCompletionRequest):
                         "index": 0,
                         "message": {
                             "role": "assistant",
-                            "content": (
-                                "Security Notice: Your request was identified as a potential prompt injection "
-                                "or security policy override and was blocked by the security firewall."
-                            ),
+                            "content": refusal_text,
                         },
                         "finish_reason": "content_filter",
                     }
@@ -276,10 +341,84 @@ async def chat_completions(request: Request, body: ChatCompletionRequest):
     else:
         stats["allowed"] += 1
 
+    upstream_payload = body.model_dump(exclude_none=True)
+
+    # 3a. Streaming SSE Proxy with Sliding-Window Canary Guard
+    if body.stream:
+        async def sse_stream_generator():
+            canary_buf = CanaryStreamBuffer(holdback_chars=32)
+            t_up_start = time.perf_counter()
+            async with httpx.AsyncClient(timeout=60.0) as client:
+                try:
+                    async with client.stream(
+                        "POST",
+                        f"{UPSTREAM_BASE_URL}/chat/completions",
+                        json=upstream_payload,
+                    ) as upstream_stream:
+                        if upstream_stream.status_code != 200:
+                            err_body = (await upstream_stream.aread()).decode("utf-8", errors="replace")
+                            yield f"data: {json.dumps({'error': {'message': err_body}})}\n\n"
+                            yield "data: [DONE]\n\n"
+                            return
+
+                        last_template = None
+                        async for raw_line in upstream_stream.aiter_lines():
+                            if not raw_line or not raw_line.startswith("data:"):
+                                continue
+                            payload_str = raw_line[5:].strip()
+                            if payload_str == "[DONE]":
+                                rem, leaked = canary_buf.flush()
+                                if rem and last_template is not None:
+                                    last_template["choices"][0]["delta"] = {"content": rem}
+                                    last_template["choices"][0]["finish_reason"] = None
+                                    yield f"data: {json.dumps(last_template)}\n\n"
+                                if leaked:
+                                    stats["canary_leaks_prevented"] += 1
+                                yield "data: [DONE]\n\n"
+                                break
+
+                            try:
+                                chunk = json.loads(payload_str)
+                            except json.JSONDecodeError:
+                                continue
+
+                            choices = chunk.get("choices") or []
+                            if choices:
+                                last_template = chunk
+                                delta = choices[0].get("delta") or {}
+                                content_piece = delta.get("content")
+                                if content_piece:
+                                    safe_piece = canary_buf.push_delta(content_piece)
+                                    if safe_piece:
+                                        chunk["choices"][0]["delta"]["content"] = safe_piece
+                                        yield f"data: {json.dumps(chunk)}\n\n"
+                                else:
+                                    yield f"data: {json.dumps(chunk)}\n\n"
+                            else:
+                                yield f"data: {json.dumps(chunk)}\n\n"
+
+                        upstream_ms = (time.perf_counter() - t_up_start) * 1000.0
+                        engine.session_tracker.record_assistant_response(session_id, canary_buf.full_text)
+                        audit_logger.log_event(
+                            request_id=req_id,
+                            client_ip=client_ip,
+                            prompt=user_prompt,
+                            verdict=verdict,
+                            risk_score=risk_score,
+                            rule_matched=inspection.get("rule_matched"),
+                            firewall_overhead_ms=overhead_ms,
+                            upstream_latency_ms=upstream_ms,
+                            output_canary_leaked=canary_buf.leaked,
+                        )
+                except httpx.ConnectError:
+                    yield f"data: {json.dumps({'error': {'message': f'Could not connect to backend LLM at {UPSTREAM_BASE_URL}.'}})}\n\n"
+                    yield "data: [DONE]\n\n"
+
+        return StreamingResponse(sse_stream_generator(), media_type="text/event-stream", headers=headers)
+
     t_up_start = time.perf_counter()
     async with httpx.AsyncClient(timeout=60.0) as client:
         try:
-            upstream_payload = body.model_dump(exclude_none=True)
             upstream_resp = await client.post(
                 f"{UPSTREAM_BASE_URL}/chat/completions",
                 json=upstream_payload,
