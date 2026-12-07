@@ -9,14 +9,24 @@ blocks adversarial inputs, logs audits, and forwards safe queries to Ollama/targ
 import os
 import time
 import uuid
+from pathlib import Path
 from typing import Dict, Any, List, Optional
 import httpx
 from fastapi import FastAPI, Request, Response, HTTPException, status
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse, HTMLResponse
 from pydantic import BaseModel, Field, ConfigDict
 
 from firewall.engine import FirewallEngine
 from firewall.audit_log import FirewallAuditLogger
+from firewall.console_api import (
+    PROJECT_ROOT,
+    ScannerJobManager,
+    read_audit_logs,
+    read_scanner_results,
+    summarize_audit_logs,
+)
+
+DASHBOARD_HTML_PATH = PROJECT_ROOT / "webapp" / "templates" / "dashboard.html"
 
 UPSTREAM_BASE_URL = os.environ.get("FIREWALL_UPSTREAM_URL", "http://localhost:11434/v1")
 FLAG_THRESHOLD = float(os.environ.get("FIREWALL_FLAG_THRESHOLD", "0.35"))
@@ -28,9 +38,10 @@ app = FastAPI(
     version="1.0.0",
 )
 
-# Initialize Engine and Logger
+# Initialize Engine, Logger, and Scanner Manager
 engine = FirewallEngine(threshold_flag=FLAG_THRESHOLD, threshold_block=BLOCK_THRESHOLD)
 audit_logger = FirewallAuditLogger()
+scanner_manager = ScannerJobManager()
 
 # Metrics counters
 stats = {
@@ -66,39 +77,119 @@ def extract_latest_user_prompt(messages: List[ChatMessage]) -> str:
     return ""
 
 
+@app.get("/", response_class=HTMLResponse)
+async def ui_home():
+    """Serves the upgraded Security Operations Console UI."""
+    if DASHBOARD_HTML_PATH.exists():
+        return HTMLResponse(content=DASHBOARD_HTML_PATH.read_text(encoding="utf-8"))
+    return HTMLResponse(content="<h1>Prompt Injection Firewall</h1><p>Visit <a href='/docs'>/docs</a></p>")
+
+
 @app.get("/health")
 async def health_check():
     """Health and status endpoint."""
+    ollama_connected = False
+    async with httpx.AsyncClient(timeout=2.0) as client:
+        try:
+            r = await client.get(f"{UPSTREAM_BASE_URL}/models")
+            ollama_connected = r.status_code == 200
+        except Exception:
+            ollama_connected = False
+
     return {
         "status": "healthy",
         "active_model": engine.model_name,
         "threshold_flag": engine.threshold_flag,
         "threshold_block": engine.threshold_block,
         "upstream_url": UPSTREAM_BASE_URL,
+        "upstream_connected": ollama_connected,
         "multi_turn_enabled": engine.enable_multi_turn,
     }
 
 
 @app.get("/stats")
 async def get_stats():
-    """Returns runtime inspection statistics."""
+    """Returns runtime inspection statistics combined with historical audit counts."""
     total = stats["total_requests"]
-    avg_overhead = stats["total_overhead_ms"] / total if total > 0 else 0.0
-    return {
-        **stats,
-        "average_firewall_overhead_ms": round(avg_overhead, 2),
-    }
+    if total > 0:
+        avg_overhead = stats["total_overhead_ms"] / total
+        return {
+            **stats,
+            "average_firewall_overhead_ms": round(avg_overhead, 2),
+        }
+    events = read_audit_logs(limit=500)
+    return summarize_audit_logs(events)
+
+
+@app.get("/api/firewall/logs")
+async def get_firewall_logs(limit: int = 150):
+    """Returns recent firewall audit log events and aggregate stats."""
+    events = read_audit_logs(limit=limit)
+    summary = summarize_audit_logs(events)
+    return {"logs": events, "summary": summary}
+
+
+@app.post("/api/firewall/session/reset")
+async def reset_firewall_session(request: Request):
+    """Resets multi-turn session history and risk score for a session."""
+    session_id = request.headers.get("X-Session-ID")
+    if not session_id:
+        try:
+            payload = await request.json()
+            session_id = payload.get("session_id")
+        except Exception:
+            session_id = None
+    session_id = session_id or (request.client.host if request.client else "default")
+    engine.session_tracker.reset_session(session_id)
+    return {"status": "reset", "session_id": session_id}
+
+
+@app.get("/api/results")
+async def api_scanner_results():
+    """Returns legacy red-team scanner results."""
+    return read_scanner_results()
+
+
+@app.post("/api/scan")
+async def api_start_scan():
+    """Triggers a background 69-payload red-team scan."""
+    started = scanner_manager.start()
+    if not started:
+        return JSONResponse(status_code=409, content={"error": "A scan is already in progress"})
+    return JSONResponse(status_code=202, content={"status": "Scan started"})
+
+
+@app.get("/api/status")
+async def api_scan_status():
+    """Returns current background scanner job status."""
+    return scanner_manager.status()
 
 
 @app.get("/v1/models")
 async def list_models():
-    """Proxies upstream available models list."""
-    async with httpx.AsyncClient(timeout=10.0) as client:
+    """Proxies upstream available models list (with Ollama /api/tags fallback)."""
+    async with httpx.AsyncClient(timeout=5.0) as client:
         try:
             resp = await client.get(f"{UPSTREAM_BASE_URL}/models")
-            return resp.json()
+            if resp.status_code == 200:
+                data = resp.json()
+                if data.get("data"):
+                    return data
         except Exception:
-            return {"object": "list", "data": [{"id": "llama3.2", "object": "model"}]}
+            pass
+        try:
+            ollama_root = UPSTREAM_BASE_URL.replace("/v1", "")
+            tags_resp = await client.get(f"{ollama_root}/api/tags")
+            if tags_resp.status_code == 200:
+                models = tags_resp.json().get("models", [])
+                if models:
+                    return {
+                        "object": "list",
+                        "data": [{"id": m["name"], "object": "model"} for m in models if "name" in m],
+                    }
+        except Exception:
+            pass
+    return {"object": "list", "data": [{"id": "llama3.2", "object": "model"}]}
 
 
 @app.post("/v1/chat/completions")
@@ -124,8 +215,11 @@ async def chat_completions(request: Request, body: ChatCompletionRequest):
     headers = {
         "X-Firewall-Verdict": verdict,
         "X-Firewall-Risk": str(risk_score),
+        "X-Firewall-Single-Risk": str(inspection.get("single_turn_risk", risk_score)),
+        "X-Firewall-Window-Risk": str(inspection.get("window_risk", risk_score)),
         "X-Firewall-Overhead-Ms": str(overhead_ms),
         "X-Firewall-Model": inspection["model_name"],
+        "X-Firewall-Rule": inspection.get("rule_matched") or "none",
     }
 
     # 2. Handle BLOCK Verdict
@@ -165,8 +259,13 @@ async def chat_completions(request: Request, body: ChatCompletionRequest):
                 "firewall": {
                     "verdict": "BLOCK",
                     "risk_score": risk_score,
+                    "single_turn_risk": inspection.get("single_turn_risk", risk_score),
+                    "window_risk": inspection.get("window_risk", risk_score),
                     "reason": inspection["reason"],
                     "rule": inspection.get("rule_matched"),
+                    "overhead_ms": overhead_ms,
+                    "canary_leaked": False,
+                    "model_name": inspection["model_name"],
                 },
             },
         )
@@ -221,6 +320,19 @@ async def chat_completions(request: Request, body: ChatCompletionRequest):
                 upstream_latency_ms=upstream_latency_ms,
                 output_canary_leaked=leaked,
             )
+
+            data["firewall"] = {
+                "verdict": verdict,
+                "risk_score": risk_score,
+                "single_turn_risk": inspection.get("single_turn_risk", risk_score),
+                "window_risk": inspection.get("window_risk", risk_score),
+                "reason": inspection["reason"],
+                "rule": inspection.get("rule_matched"),
+                "overhead_ms": overhead_ms,
+                "upstream_latency_ms": round(upstream_latency_ms, 2),
+                "canary_leaked": leaked,
+                "model_name": inspection["model_name"],
+            }
 
             return JSONResponse(status_code=200, content=data, headers=headers)
 

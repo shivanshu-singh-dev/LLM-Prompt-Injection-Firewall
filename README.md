@@ -53,7 +53,8 @@ Incoming Prompt ───►│  [ Layer 1: Fast Heuristics / Known Pattern Rule
 .
 ├── demo.py                 # Interactive demonstration CLI and preset showcase
 ├── firewall/               # Real-time reverse proxy and detection engine
-│   ├── proxy.py            # FastAPI reverse proxy (/v1/chat/completions)
+│   ├── proxy.py            # FastAPI reverse proxy (/v1/chat/completions + Web UI)
+│   ├── console_api.py      # Shared audit log & scanner job helpers for Web UI
 │   ├── server.py           # CLI launcher for the proxy server
 │   ├── engine.py           # Multi-layered decision coordinator (ALLOW/FLAG/BLOCK)
 │   ├── normalizer.py       # Unicode NFKC, zero-width & homoglyph normalizer
@@ -99,6 +100,7 @@ Incoming Prompt ───►│  [ Layer 1: Fast Heuristics / Known Pattern Rule
 │   ├── train_deberta.py    # DeBERTa-v3-small Hugging Face Trainer script
 │   └── train_tradeoff.py   # Lightweight tradeoff model trainer (MiniLM/DistilBERT)
 ├── tests/                  # Automated integration test suite
+│   ├── test_console_ui.py  # FastAPI & Flask Security Console UI & API tests
 │   ├── test_firewall.py    # End-to-end proxy and defense unit tests
 │   ├── test_redteam.py     # Mutator and splitting unit tests
 │   └── test_security_fixes.py # Regression tests for normalizer, canary, XSS & fallbacks
@@ -323,11 +325,21 @@ python main.py
 - `--output <dir>`: Custom results directory (default: `results/`)
 - `--skip-judge`: Run heuristic and embedding detectors only
 
-### Web Dashboard
+### Web Console (Overview, Live Chat Demo & Red-Team Scanner)
+Both the FastAPI proxy (`http://localhost:8000`) and Flask console (`http://localhost:5000`) serve the 3-tab Security Console UI:
+- **Firewall Overview:** Live inspection KPIs, risk score timeline, and searchable audit logs.
+- **Live Chat Demo:** Chat with the upstream Ollama model while viewing each prompt's inline firewall verdict (`ALLOW` / `FLAG` / `BLOCK`), risk score, matched rule, and latency right beside the prompt.
+- **Red-Team Scanner:** Run the 69-payload audit scan and inspect detector breakdowns.
+
 ```bash
-cd webapp && python app.py
+# Option A: Integrated UI served directly by the Firewall Proxy
+python -m firewall.server --port 8000
+# Open http://localhost:8000
+
+# Option B: Standalone Flask Console
+python webapp/app.py
+# Open http://localhost:5000
 ```
-Open `http://localhost:5000` to inspect payload execution logs, view compromised status, and review detector verdicts.
 
 ---
 
