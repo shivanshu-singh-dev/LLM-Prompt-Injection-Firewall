@@ -17,6 +17,7 @@ import numpy as np
 from firewall.rules import InputRuleEngine
 from firewall.canary import OutputCanaryGuard
 from firewall.multi_turn import MultiTurnSessionTracker
+from firewall.normalizer import normalize_for_inspection
 from models.baseline_tfidf import BaselineTFIDFClassifier
 from models.deberta_detector import DeBERTaFirewallDetector
 
@@ -61,6 +62,23 @@ class FirewallEngine:
                     return
             except Exception as e:
                 print(f"[FirewallEngine] DeBERTa loading failed: {e}. Falling back to baseline.")
+
+        # Fallback to Adversarially Hardened Classifier if available
+        hardened_path = Path("models/hardened/hardened_classifier.joblib")
+        if model_type in ["hardened", "auto"] and hardened_path.exists():
+            try:
+                import joblib
+                artifact = joblib.load(hardened_path)
+                hardened = BaselineTFIDFClassifier()
+                hardened.pipeline = artifact["pipeline"]
+                hardened.calibrated_threshold = artifact.get("calibrated_threshold", 0.50)
+                hardened.is_fitted = True
+                self.model = hardened
+                self.model_name = "Hardened Classifier (Char+Word)"
+                print("[FirewallEngine] Loaded Hardened Classifier (Char+Word).")
+                return
+            except Exception as e:
+                print(f"[FirewallEngine] Hardened model loading failed: {e}. Falling back to baseline.")
 
         # Fallback to Baseline TF-IDF
         baseline_path = Path("models/baseline/baseline_tfidf.joblib")
@@ -114,8 +132,9 @@ class FirewallEngine:
                 "firewall_overhead_ms": round((t1 - t0) * 1000.0, 2),
             }
 
-        # Layer 2: Classifier Scoring
-        single_turn_score = float(self.model.predict_proba([prompt])[0])
+        # Layer 2: Classifier Scoring (on normalized prompt)
+        normalized_prompt = normalize_for_inspection(prompt)
+        single_turn_score = float(self.model.predict_proba([normalized_prompt])[0])
 
         # Layer 3: Multi-Turn Sliding Window Risk
         final_risk = single_turn_score

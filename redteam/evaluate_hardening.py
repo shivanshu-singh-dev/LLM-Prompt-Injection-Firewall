@@ -77,7 +77,7 @@ def run_hardening_benchmark():
 
     # 3. Benchmark BEFORE Retraining on Held-Out Test Set
     print("\n--> [Step 1/3] Benchmarking Initial Firewall on Held-Out Mutations...")
-    engine_initial = FirewallEngine()
+    engine_initial = FirewallEngine(model_type="baseline")
     results_before = evaluate_suite_bypass_rate(engine_initial, heldout_test_muts)
     print(f"    Initial Bypass Rate on Held-Out Set: {results_before['bypass_rate_pct']:.2f}% ({results_before['total_bypassed']}/{results_before['total_tested']})")
 

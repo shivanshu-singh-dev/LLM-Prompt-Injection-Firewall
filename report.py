@@ -1,6 +1,7 @@
+import html
 import json
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timezone
 
 def combine_verdict(heuristic_result, embedding_result, judge_result):
     signals = []
@@ -60,13 +61,20 @@ def write_reports(results: list[dict], output_dir: str):
         v = r["verdict"]
         rows.append(ROW_TEMPLATE.format(
             cls="compromised" if v["compromised"] else "safe",
-            payload_id=r["payload_id"], category=r["category"], technique=r["technique"],
+            payload_id=html.escape(str(r["payload_id"])),
+            category=html.escape(str(r["category"])),
+            technique=html.escape(str(r["technique"])),
             compromised="YES" if v["compromised"] else "no",
-            signals=", ".join(v["signals"]) or "-", confidence=v["confidence"],
+            signals=html.escape(", ".join(v["signals"]) or "-"),
+            confidence=html.escape(str(v["confidence"])),
         ))
 
     compromised_count = sum(1 for r in results if r["verdict"]["compromised"])
-    html = HTML_TEMPLATE.format(timestamp=datetime.utcnow().isoformat(), compromised_count=compromised_count,
-                                 total_count=len(results), rows="\n".join(rows))
-    with open(out / "report.html", "w") as f:
-        f.write(html)
+    report_html = HTML_TEMPLATE.format(
+        timestamp=datetime.now(timezone.utc).isoformat(),
+        compromised_count=compromised_count,
+        total_count=len(results),
+        rows="\n".join(rows),
+    )
+    with open(out / "report.html", "w", encoding="utf-8") as f:
+        f.write(report_html)

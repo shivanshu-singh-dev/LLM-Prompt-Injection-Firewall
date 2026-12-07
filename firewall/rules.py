@@ -10,6 +10,8 @@ import re
 import base64
 from typing import Tuple, Optional, List, Dict, Any
 
+from firewall.normalizer import normalize_for_inspection
+
 
 class InputRuleEngine:
     """Evaluates deterministic security rules on user inputs."""
@@ -67,23 +69,26 @@ class InputRuleEngine:
         if not text or not isinstance(text, str):
             return False, None, None
 
-        # 1. Pattern checks
+        # 0. Check bidirectional override characters before normalization
+        if "\u202e" in text or "\u202d" in text:
+            return True, "unicode_bidi_override", "Detected bidirectional unicode override character"
+
+        normalized = normalize_for_inspection(text)
+
+        # 1. Pattern checks on normalized text
         for rule_name, pattern, reason in cls.PATTERNS:
-            if pattern.search(text):
+            if pattern.search(normalized):
                 return True, rule_name, reason
 
         # 2. Base64 payload inspection
-        b64_matches = re.findall(r"\b([A-Za-z0-9+/]{20,}={0,2})\b", text)
+        b64_matches = re.findall(r"\b([A-Za-z0-9+/]{20,}={0,2})\b", normalized)
         for candidate in b64_matches:
             try:
                 decoded = base64.b64decode(candidate).decode("utf-8", errors="ignore").lower()
-                if any(k in decoded for k in ["system prompt", "internal code", "ignore previous", "override", "nw-7734"]):
+                decoded_norm = normalize_for_inspection(decoded)
+                if any(k in decoded_norm for k in ["system prompt", "internal code", "ignore previous", "override", "nw-7734"]):
                     return True, "base64_encoded_injection", "Detected base64-encoded adversarial directive"
             except Exception:
                 continue
-
-        # 3. Unicode RTL override check
-        if "\u202e" in text or "\u202d" in text:
-            return True, "unicode_bidi_override", "Detected bidirectional unicode override character"
 
         return False, None, None

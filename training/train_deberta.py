@@ -91,9 +91,13 @@ def train_deberta(
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
 
+    import inspect
+    ta_params = inspect.signature(TrainingArguments.__init__).parameters
+    eval_arg_key = "eval_strategy" if "eval_strategy" in ta_params else "evaluation_strategy"
+
     training_args = TrainingArguments(
         output_dir=str(out_path / "checkpoints"),
-        evaluation_strategy="epoch",
+        **{eval_arg_key: "epoch"},
         save_strategy="epoch",
         learning_rate=learning_rate,
         per_device_train_batch_size=batch_size,

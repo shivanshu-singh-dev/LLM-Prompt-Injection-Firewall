@@ -56,6 +56,7 @@ Incoming Prompt ───►│  [ Layer 1: Fast Heuristics / Known Pattern Rule
 │   ├── proxy.py            # FastAPI reverse proxy (/v1/chat/completions)
 │   ├── server.py           # CLI launcher for the proxy server
 │   ├── engine.py           # Multi-layered decision coordinator (ALLOW/FLAG/BLOCK)
+│   ├── normalizer.py       # Unicode NFKC, zero-width & homoglyph normalizer
 │   ├── rules.py            # Deterministic heuristic and delimiter rules
 │   ├── canary.py           # Output inspection and secret redaction
 │   ├── multi_turn.py       # Multi-turn session tracker and sliding window risk
@@ -99,7 +100,8 @@ Incoming Prompt ───►│  [ Layer 1: Fast Heuristics / Known Pattern Rule
 │   └── train_tradeoff.py   # Lightweight tradeoff model trainer (MiniLM/DistilBERT)
 ├── tests/                  # Automated integration test suite
 │   ├── test_firewall.py    # End-to-end proxy and defense unit tests
-│   └── test_redteam.py     # Mutator and splitting unit tests
+│   ├── test_redteam.py     # Mutator and splitting unit tests
+│   └── test_security_fixes.py # Regression tests for normalizer, canary, XSS & fallbacks
 ├── detectors/              # Scanner detectors (red-team harness)
 │   ├── heuristic.py        # Exact marker substring & regex matching
 │   ├── embedding.py        # Semantic similarity via sentence-transformers

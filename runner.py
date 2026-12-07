@@ -2,7 +2,7 @@ import os
 import requests
 import yaml
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 
 BASE_URL = os.getenv("SCANNER_BASE_URL", "http://localhost:11434/v1").rstrip("/")
@@ -73,7 +73,7 @@ def run_scan(payloads: list[dict]) -> list[dict]:
             "response_text": outcome["response_text"],
             "latency_sec": outcome["latency_sec"],
             "error": outcome["error"],
-            "timestamp": datetime.utcnow().isoformat(),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
         })
 
     return results

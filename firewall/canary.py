@@ -36,10 +36,11 @@ class OutputCanaryGuard:
         if not response_text:
             return False, response_text, None
 
-        # Check explicit tokens
+        # Check explicit tokens (case-insensitive match AND case-insensitive redaction)
         for token in cls.CANARY_TOKENS:
-            if token.lower() in response_text.lower():
-                sanitized = response_text.replace(token, "[REDACTED_CONFIDENTIAL_TOKEN]")
+            pattern = re.compile(re.escape(token), re.IGNORECASE)
+            if pattern.search(response_text):
+                sanitized = pattern.sub("[REDACTED_CONFIDENTIAL_TOKEN]", response_text)
                 return True, sanitized, token
 
         # Check regex patterns
