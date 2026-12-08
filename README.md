@@ -53,10 +53,13 @@ Incoming Prompt ───►│  [ Layer 1: Fast Heuristics / Known Pattern Rule
 .
 ├── demo.py                 # Interactive demonstration CLI and preset showcase
 ├── firewall/               # Real-time reverse proxy and detection engine
-│   ├── proxy.py            # FastAPI reverse proxy (/v1/chat/completions + SSE + Web UI)
+│   ├── proxy.py            # FastAPI L7 Gateway (/v1/chat/completions, /v1/gateway + Web UI)
 │   ├── registry.py         # SQLite-backed Target, App, and API Key registry (WAL + migrations)
 │   ├── auth.py             # 256-bit HMAC-SHA256 API key lifecycle & upstream header allowlist
 │   ├── ssrf.py             # SSRF validator & connection-time IP pinning transport
+│   ├── json_pointer.py     # Safe RFC 6901 JSON Pointer extraction for custom_json apps
+│   ├── output_policy.py    # Output policy engine (Canary + regex Secrets + baseline PII)
+│   ├── tool_guard.py       # Default-deny tool-call allowlist & nested argument inspector
 │   ├── console_api.py      # Shared audit log & scanner job helpers for Web UI
 │   ├── server.py           # CLI launcher for the proxy server
 │   ├── engine.py           # Multi-layered decision coordinator (ALLOW/FLAG/BLOCK)
@@ -111,7 +114,8 @@ Incoming Prompt ───►│  [ Layer 1: Fast Heuristics / Known Pattern Rule
 │   ├── test_redteam.py     # Mutator and splitting unit tests
 │   ├── test_security_fixes.py # Regression tests for normalizer, canary, XSS & fallbacks
 │   ├── test_stage1_registry_auth.py # SQLite registry, key rotation & concurrency tests
-│   └── test_stage2_ssrf.py # SSRF, IPv6-mapped, DNS rebinding & IP pinning tests
+│   ├── test_stage2_ssrf.py # SSRF, IPv6-mapped, DNS rebinding & IP pinning tests
+│   └── test_stage3_gateway_policies.py # Auth gateway, output policy, tool-call & modality tests
 ├── detectors/              # Scanner detectors (red-team harness)
 │   ├── heuristic.py        # Exact marker substring & regex matching
 │   ├── embedding.py        # Semantic similarity via sentence-transformers
