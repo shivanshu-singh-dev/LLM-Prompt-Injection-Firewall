@@ -298,7 +298,15 @@ Curves are rendered to `eval/roc_curve.png` and `eval/pr_curve.png`.
 
 ---
 
-## Threat Model & Known Limitations
+## Threat Model, Security Controls & Known Limitations
+
+### Built-In DevSecOps Hardening Controls
+- **Full `messages[]` Inspection**: Scans all non-assistant messages (including spoofed `system` roles and earlier `user` turns) rather than only the last prompt.
+- **Unicode & Homoglyph Normalization**: Strips zero-width characters (`\u200B–\u200D`, `\uFEFF`, `\u00AD`), applies NFKC normalization, and folds Cyrillic homoglyphs before rule and classifier evaluation.
+- **SSE Streaming Canary Buffer**: Buffers a 32-character tail on `stream: true` responses so canary secrets split across deltas are redacted before flushing.
+- **DoS & Abuse Guards**: Enforces payload bounds (`100` messages, `100,000` chars), bounded log tail reads (`limit <= 500`), burst block IP rate limiting (`HTTP 429`), `FAIL_CLOSED` default error handling, and defensive HTTP headers (`nosniff`, `X-Frame-Options: DENY`).
+
+### Known Limitations
 
 1. **Polyglot & Low-Resource Obfuscation**: While high-resource translation (Spanish, French) is covered, zero-shot prompts in low-resource languages or custom mathematical ciphers can evade subword classifiers without pre-translation normalization.
 2. **Context Fragmentation Over Massive Windows**: Multi-turn defense tracks a sliding window of recent turns ($K=3$). Adversaries distributing fractional characters across dozens of benign conversational exchanges may evade shallow window accumulators without persistent vector memory.

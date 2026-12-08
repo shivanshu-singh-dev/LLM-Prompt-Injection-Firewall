@@ -13,7 +13,7 @@ import uuid
 from pathlib import Path
 from typing import Dict, Any, List, Optional
 import httpx
-from fastapi import FastAPI, Request, Response, HTTPException, status
+from fastapi import FastAPI, Query, Request, Response, HTTPException, status
 from fastapi.responses import JSONResponse, StreamingResponse, HTMLResponse
 from pydantic import BaseModel, Field, ConfigDict
 
@@ -24,9 +24,11 @@ from firewall.streaming import CanaryStreamBuffer
 from firewall.console_api import (
     PROJECT_ROOT,
     ScannerJobManager,
+    inspect_all_messages,
     read_audit_logs,
     read_scanner_results,
     summarize_audit_logs,
+    validate_chat_payload,
 )
 
 DASHBOARD_HTML_PATH = PROJECT_ROOT / "webapp" / "templates" / "dashboard.html"
@@ -43,6 +45,16 @@ app = FastAPI(
     description="Real-time security firewall proxy protecting LLM endpoints",
     version="1.0.0",
 )
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    """Attaches standard defensive HTTP headers to all responses."""
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    return response
 
 # Initialize Engine, Logger, Rate Limiter, and Scanner Manager
 engine = FirewallEngine(threshold_flag=FLAG_THRESHOLD, threshold_block=BLOCK_THRESHOLD)
@@ -129,7 +141,7 @@ async def get_stats():
 
 
 @app.get("/api/firewall/logs")
-async def get_firewall_logs(limit: int = 150):
+async def get_firewall_logs(limit: int = Query(150, ge=1, le=500)):
     """Returns recent firewall audit log events and aggregate stats."""
     events = read_audit_logs(limit=limit)
     summary = summarize_audit_logs(events)
@@ -223,14 +235,22 @@ async def chat_completions(request: Request, body: ChatCompletionRequest):
             },
         )
 
-    stats["total_requests"] += 1
-    user_prompt = extract_latest_user_prompt(body.messages)
+    raw_messages = [m.model_dump() for m in body.messages]
+    ok, err_msg = validate_chat_payload(raw_messages)
+    if not ok:
+        return JSONResponse(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE if "exceeds" in (err_msg or "") else status.HTTP_400_BAD_REQUEST,
+            content={"error": {"message": err_msg, "type": "invalid_request_error"}},
+        )
 
-    # 1. Inspect Prompt through Firewall Engine (honoring FAIL_MODE policy)
+    stats["total_requests"] += 1
+
+    # 1. Inspect Prompt & All Non-Assistant Messages through Firewall Engine
     fail_open_used = False
     try:
-        inspection = engine.inspect_prompt(user_prompt, session_id=session_id)
+        user_prompt, inspection = inspect_all_messages(engine, raw_messages, session_id=session_id)
     except Exception as exc:
+        user_prompt = extract_latest_user_prompt(body.messages)
         if FAIL_MODE == "FAIL_CLOSED":
             return JSONResponse(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -387,11 +407,27 @@ async def chat_completions(request: Request, body: ChatCompletionRequest):
                                 last_template = chunk
                                 delta = choices[0].get("delta") or {}
                                 content_piece = delta.get("content")
+                                finish_reason = choices[0].get("finish_reason")
+
                                 if content_piece:
                                     safe_piece = canary_buf.push_delta(content_piece)
                                     if safe_piece:
                                         chunk["choices"][0]["delta"]["content"] = safe_piece
+                                        if finish_reason:
+                                            rem, _ = canary_buf.flush()
+                                            chunk["choices"][0]["delta"]["content"] += rem
                                         yield f"data: {json.dumps(chunk)}\n\n"
+                                    elif finish_reason:
+                                        rem, _ = canary_buf.flush()
+                                        chunk["choices"][0]["delta"]["content"] = rem
+                                        yield f"data: {json.dumps(chunk)}\n\n"
+                                elif finish_reason:
+                                    rem, _ = canary_buf.flush()
+                                    if rem:
+                                        flush_chunk = dict(chunk)
+                                        flush_chunk["choices"] = [{"index": 0, "delta": {"content": rem}, "finish_reason": None}]
+                                        yield f"data: {json.dumps(flush_chunk)}\n\n"
+                                    yield f"data: {json.dumps(chunk)}\n\n"
                                 else:
                                     yield f"data: {json.dumps(chunk)}\n\n"
                             else:

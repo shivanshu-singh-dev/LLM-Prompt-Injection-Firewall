@@ -1,46 +1,53 @@
 """
-Shared Console API helpers for both FastAPI (port 8000) and Flask (port 5000).
+Shared Console API & Security Validation Helpers for FastAPI (port 8000) and Flask (port 5000).
 
 Provides:
-- Audit log JSONL reading & summary aggregation
-- Scanner report reading
+- Bounded tail reading and summarization of JSONL audit logs
+- Request payload bounds checking against ReDoS / memory DoS
+- Multi-message inspection preventing hidden-turn / spoofed-system-role bypasses
 - Thread-safe background execution manager for main.py scanner runs
 """
 
+from collections import deque
 import json
 import subprocess
 import sys
 import threading
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_AUDIT_LOG = PROJECT_ROOT / "logs" / "firewall_audit.jsonl"
 DEFAULT_REPORT_JSON = PROJECT_ROOT / "results" / "report.json"
 MAIN_PY_PATH = PROJECT_ROOT / "main.py"
 
+MAX_MESSAGES_PER_REQUEST = 100
+MAX_TOTAL_PROMPT_CHARS = 100_000
+
 
 def read_audit_logs(log_path: Path = DEFAULT_AUDIT_LOG, limit: int = 200) -> List[Dict[str, Any]]:
-    """Reads recent firewall audit events in reverse chronological order."""
+    """Reads recent firewall audit events in reverse chronological order using a bounded tail."""
+    bounded_limit = max(1, min(int(limit), 500))
     if not log_path.exists():
         return []
 
-    events: List[Dict[str, Any]] = []
+    tail_lines: deque = deque(maxlen=bounded_limit)
     try:
         with open(log_path, "r", encoding="utf-8") as f:
             for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    events.append(json.loads(line))
-                except json.JSONDecodeError:
-                    continue
+                stripped = line.strip()
+                if stripped:
+                    tail_lines.append(stripped)
     except OSError:
         return []
 
-    events.reverse()
-    return events[:limit]
+    events: List[Dict[str, Any]] = []
+    for line in reversed(tail_lines):
+        try:
+            events.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return events
 
 
 def summarize_audit_logs(events: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -62,6 +69,59 @@ def summarize_audit_logs(events: List[Dict[str, Any]]) -> Dict[str, Any]:
         "canary_leaks_prevented": canary_leaks,
         "average_firewall_overhead_ms": avg_overhead,
     }
+
+
+def validate_chat_payload(messages: List[Dict[str, str]]) -> Tuple[bool, Optional[str]]:
+    """Enforces bounds on message count and total character length to prevent ReDoS/DoS."""
+    if not messages:
+        return False, "messages list cannot be empty"
+    if len(messages) > MAX_MESSAGES_PER_REQUEST:
+        return False, f"messages count exceeds limit ({MAX_MESSAGES_PER_REQUEST})"
+    total_chars = sum(len(str(m.get("content", ""))) for m in messages)
+    if total_chars > MAX_TOTAL_PROMPT_CHARS:
+        return False, f"total prompt length exceeds limit ({MAX_TOTAL_PROMPT_CHARS} chars)"
+    return True, None
+
+
+def inspect_all_messages(engine: Any, messages: List[Dict[str, str]], session_id: str) -> Tuple[str, Dict[str, Any]]:
+    """
+    Inspects the latest user prompt through full multi-turn tracking AND scans all
+    non-assistant messages (including earlier user turns and spoofed system/tool messages)
+    so attackers cannot bypass inspection by hiding injections in prior array items.
+    """
+    latest_user_idx = -1
+    latest_user_prompt = ""
+    for idx in range(len(messages) - 1, -1, -1):
+        if str(messages[idx].get("role", "")).lower() == "user":
+            latest_user_idx = idx
+            latest_user_prompt = str(messages[idx].get("content", ""))
+            break
+
+    inspection = engine.inspect_prompt(latest_user_prompt, session_id=session_id)
+    if inspection["verdict"] == "BLOCK":
+        return latest_user_prompt, inspection
+
+    # Scan any earlier non-assistant messages (e.g., spoofed system role or buried user turns)
+    for idx, msg in enumerate(messages):
+        if idx == latest_user_idx:
+            continue
+        role = str(msg.get("role", "")).lower()
+        if role == "assistant":
+            continue
+        content = str(msg.get("content", ""))
+        if not content.strip():
+            continue
+
+        rule_hit, rule_name, rule_reason = engine.rule_engine.inspect(content)
+        msg_score = float(engine.model.predict_proba([content])[0])
+        if rule_hit or msg_score >= engine.threshold_block:
+            inspection["verdict"] = "BLOCK"
+            inspection["risk_score"] = round(max(float(inspection["risk_score"]), msg_score, 0.85 if rule_hit else msg_score), 4)
+            inspection["rule_matched"] = rule_name if rule_hit else inspection.get("rule_matched")
+            inspection["reason"] = f"Blocked malicious content in {role} message[{idx}]: {rule_reason or 'high risk score'}"
+            break
+
+    return latest_user_prompt, inspection
 
 
 def read_scanner_results(report_path: Path = DEFAULT_REPORT_JSON) -> Dict[str, Any]:

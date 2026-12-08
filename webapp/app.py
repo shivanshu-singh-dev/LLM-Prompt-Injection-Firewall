@@ -1,6 +1,6 @@
 ﻿"""
 Flask Web Console (port 5000) sharing the upgraded Security Operations UI
-with the FastAPI Firewall Proxy (port 8000).
+and hardened inspection pipeline with the FastAPI Firewall Proxy (port 8000).
 """
 
 import os
@@ -17,21 +17,36 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from firewall.console_api import (
     ScannerJobManager,
+    inspect_all_messages,
     read_audit_logs,
     read_scanner_results,
     summarize_audit_logs,
+    validate_chat_payload,
 )
 from firewall.engine import FirewallEngine
 from firewall.audit_log import FirewallAuditLogger
+from firewall.rate_limiter import BlockRateLimiter
 
 UPSTREAM_BASE_URL = os.environ.get("FIREWALL_UPSTREAM_URL", "http://localhost:11434/v1").rstrip("/")
 FLAG_THRESHOLD = float(os.environ.get("FIREWALL_FLAG_THRESHOLD", "0.35"))
 BLOCK_THRESHOLD = float(os.environ.get("FIREWALL_BLOCK_THRESHOLD", "0.65"))
+FAIL_MODE = os.environ.get("FIREWALL_FAIL_MODE", "FAIL_CLOSED").upper()
+BLOCK_RATE_LIMIT = int(os.environ.get("FIREWALL_BLOCK_RATE_LIMIT", "10"))
+RATE_LIMIT_WINDOW = int(os.environ.get("FIREWALL_RATE_LIMIT_WINDOW", "60"))
 
 app = Flask(__name__, template_folder="templates")
 scanner_manager = ScannerJobManager()
 engine = FirewallEngine(threshold_flag=FLAG_THRESHOLD, threshold_block=BLOCK_THRESHOLD)
 audit_logger = FirewallAuditLogger()
+rate_limiter = BlockRateLimiter(max_blocks=BLOCK_RATE_LIMIT, window_seconds=RATE_LIMIT_WINDOW)
+
+
+@app.after_request
+def add_security_headers(response):
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    return response
 
 
 @app.route("/")
@@ -60,7 +75,10 @@ def health():
 
 @app.route("/api/firewall/logs")
 def get_firewall_logs():
-    limit = int(request.args.get("limit", 150))
+    try:
+        limit = int(request.args.get("limit", 150))
+    except (TypeError, ValueError):
+        limit = 150
     events = read_audit_logs(limit=limit)
     return jsonify({"logs": events, "summary": summarize_audit_logs(events)})
 
@@ -88,17 +106,36 @@ def list_models():
 def chat_completions():
     body = request.get_json(silent=True) or {}
     messages = body.get("messages", [])
-    user_prompt = ""
-    for msg in reversed(messages):
-        if str(msg.get("role", "")).lower() == "user":
-            user_prompt = msg.get("content", "")
-            break
+    ok, err_msg = validate_chat_payload(messages)
+    if not ok:
+        status_code = 413 if "exceeds" in (err_msg or "") else 400
+        return jsonify({"error": {"message": err_msg, "type": "invalid_request_error"}}), status_code
 
     req_id = str(uuid.uuid4())
     client_ip = request.remote_addr or "127.0.0.1"
     session_id = request.headers.get("X-Session-ID", client_ip)
 
-    inspection = engine.inspect_prompt(user_prompt, session_id=session_id)
+    limited, retry_after = rate_limiter.is_rate_limited(client_ip)
+    if limited:
+        return jsonify({"error": {"message": f"Too many blocked injection attempts. Retry after {retry_after}s."}}), 429
+
+    try:
+        user_prompt, inspection = inspect_all_messages(engine, messages, session_id=session_id)
+    except Exception as exc:
+        if FAIL_MODE == "FAIL_CLOSED":
+            return jsonify({"error": {"message": "Security inspection unavailable; blocked under FAIL_CLOSED policy."}}), 403
+        user_prompt = str(messages[-1].get("content", "")) if messages else ""
+        inspection = {
+            "verdict": "ALLOW",
+            "risk_score": 0.0,
+            "single_turn_risk": 0.0,
+            "window_risk": 0.0,
+            "rule_matched": None,
+            "reason": f"Allowed under FAIL_OPEN ({exc})",
+            "model_name": engine.model_name,
+            "firewall_overhead_ms": 0.0,
+        }
+
     verdict = inspection["verdict"]
     risk_score = inspection["risk_score"]
     overhead_ms = inspection["firewall_overhead_ms"]
@@ -116,6 +153,7 @@ def chat_completions():
     }
 
     if verdict == "BLOCK":
+        rate_limiter.record_block(client_ip)
         audit_logger.log_event(
             request_id=req_id,
             client_ip=client_ip,
@@ -143,7 +181,9 @@ def chat_completions():
 
     t0 = time.perf_counter()
     try:
-        resp = http_requests.post(f"{UPSTREAM_BASE_URL}/chat/completions", json=body, timeout=60)
+        upstream_body = dict(body)
+        upstream_body["stream"] = False
+        resp = http_requests.post(f"{UPSTREAM_BASE_URL}/chat/completions", json=upstream_body, timeout=60)
         upstream_ms = (time.perf_counter() - t0) * 1000.0
         if resp.status_code != 200:
             return jsonify({"error": {"message": resp.text}, "firewall": fw_meta}), resp.status_code
