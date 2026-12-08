@@ -54,6 +54,8 @@ Incoming Prompt ───►│  [ Layer 1: Fast Heuristics / Known Pattern Rule
 ├── demo.py                 # Interactive demonstration CLI and preset showcase
 ├── firewall/               # Real-time reverse proxy and detection engine
 │   ├── proxy.py            # FastAPI reverse proxy (/v1/chat/completions + SSE + Web UI)
+│   ├── registry.py         # SQLite-backed Target, App, and API Key registry (WAL + migrations)
+│   ├── auth.py             # 256-bit HMAC-SHA256 API key lifecycle & upstream header allowlist
 │   ├── console_api.py      # Shared audit log & scanner job helpers for Web UI
 │   ├── server.py           # CLI launcher for the proxy server
 │   ├── engine.py           # Multi-layered decision coordinator (ALLOW/FLAG/BLOCK)
@@ -106,7 +108,8 @@ Incoming Prompt ───►│  [ Layer 1: Fast Heuristics / Known Pattern Rule
 │   ├── test_firewall.py    # End-to-end proxy and defense unit tests
 │   ├── test_production_hardening.py # SSE streaming, rate-limit, async log & fail-mode tests
 │   ├── test_redteam.py     # Mutator and splitting unit tests
-│   └── test_security_fixes.py # Regression tests for normalizer, canary, XSS & fallbacks
+│   ├── test_security_fixes.py # Regression tests for normalizer, canary, XSS & fallbacks
+│   └── test_stage1_registry_auth.py # SQLite registry, key rotation & concurrency tests
 ├── detectors/              # Scanner detectors (red-team harness)
 │   ├── heuristic.py        # Exact marker substring & regex matching
 │   ├── embedding.py        # Semantic similarity via sentence-transformers
