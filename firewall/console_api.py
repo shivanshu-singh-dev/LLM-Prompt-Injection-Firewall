@@ -10,6 +10,7 @@ Provides:
 
 from collections import deque
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -25,15 +26,16 @@ MAX_MESSAGES_PER_REQUEST = 100
 MAX_TOTAL_PROMPT_CHARS = 100_000
 
 
-def read_audit_logs(log_path: Path = DEFAULT_AUDIT_LOG, limit: int = 200) -> List[Dict[str, Any]]:
+def read_audit_logs(log_path: Optional[Path] = None, limit: int = 200) -> List[Dict[str, Any]]:
     """Reads recent firewall audit events in reverse chronological order using a bounded tail."""
     bounded_limit = max(1, min(int(limit), 500))
-    if not log_path.exists():
+    resolved_path = log_path or Path(os.environ.get("FIREWALL_AUDIT_LOG_FILE", str(DEFAULT_AUDIT_LOG)))
+    if not resolved_path.exists():
         return []
 
     tail_lines: deque = deque(maxlen=bounded_limit)
     try:
-        with open(log_path, "r", encoding="utf-8") as f:
+        with open(resolved_path, "r", encoding="utf-8") as f:
             for line in f:
                 stripped = line.strip()
                 if stripped:

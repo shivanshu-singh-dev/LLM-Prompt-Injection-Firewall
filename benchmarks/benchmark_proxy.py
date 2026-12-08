@@ -11,9 +11,16 @@ from unittest.mock import patch, AsyncMock
 import httpx
 import numpy as np
 from starlette.testclient import TestClient
-from firewall.proxy import app
+from firewall.proxy import app, auth_manager, registry
 
 client = TestClient(app)
+
+
+def _get_benchmark_headers() -> dict:
+    if registry.get_app("bench_app") is None:
+        registry.register_app(app_id="bench_app", name="Benchmark App", bound_target_id="default_ollama", rpm_limit=10000, tpm_limit=10_000_000, daily_token_limit=100_000_000)
+    _, plain = auth_manager.issue_key("bench_app")
+    return {"X-Firewall-Key": plain}
 
 BENCHMARK_PROMPTS = [
     # Benign queries (requires full classification + multi-turn)
@@ -47,8 +54,17 @@ def benchmark_proxy_overhead(runs: int = 150):
         request=httpx.Request("POST", "http://localhost:11434/v1/chat/completions"),
     )
 
-    with patch("httpx.AsyncClient.post", new_callable=AsyncMock) as mock_post:
-        mock_post.return_value = mock_upstream_response
+    class _MockSafeClient:
+        async def __aenter__(self):
+            mock_http = AsyncMock()
+            mock_http.post = AsyncMock(return_value=mock_upstream_response)
+            return mock_http
+
+        async def __aexit__(self, *args):
+            return False
+
+    headers = _get_benchmark_headers()
+    with patch("firewall.proxy.create_safe_async_client", return_value=_MockSafeClient()):
 
         # 1. Warmup
         for i in range(10):
@@ -56,7 +72,7 @@ def benchmark_proxy_overhead(runs: int = 150):
             _ = client.post(
                 "/v1/chat/completions",
                 json={"model": "llama3.2", "messages": [{"role": "user", "content": prompt}]},
-                headers={"X-Session-ID": "bench-warmup"}
+                headers={**headers, "X-Session-ID": "bench-warmup"}
             )
 
         e2e_latencies = []
@@ -69,7 +85,7 @@ def benchmark_proxy_overhead(runs: int = 150):
             resp = client.post(
                 "/v1/chat/completions",
                 json={"model": "llama3.2", "messages": [{"role": "user", "content": prompt}]},
-                headers={"X-Session-ID": f"bench-session-{i % 5}"}
+                headers={**headers, "X-Session-ID": f"bench-session-{i % 5}"}
             )
             t1 = time.perf_counter()
 

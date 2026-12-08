@@ -84,6 +84,7 @@ def get_firewall_logs():
 
 
 @app.route("/api/firewall/session/reset", methods=["POST"])
+@app.route("/api/demo/reset", methods=["POST"])
 def reset_session():
     data = request.get_json(silent=True) or {}
     session_id = request.headers.get("X-Session-ID") or data.get("session_id") or request.remote_addr or "default"
@@ -103,8 +104,11 @@ def list_models():
 
 
 @app.route("/v1/chat/completions", methods=["POST"])
+@app.route("/api/demo/chat", methods=["POST"])
 def chat_completions():
     body = request.get_json(silent=True) or {}
+    if body.get("stream") is True:
+        return jsonify({"error": {"message": "Streaming (stream=true) is disabled; full response inspection is required.", "type": "unsupported_parameter"}}), 400
     messages = body.get("messages", [])
     ok, err_msg = validate_chat_payload(messages)
     if not ok:
@@ -183,10 +187,21 @@ def chat_completions():
     try:
         upstream_body = dict(body)
         upstream_body["stream"] = False
-        resp = http_requests.post(f"{UPSTREAM_BASE_URL}/chat/completions", json=upstream_body, timeout=60)
+        resp = http_requests.post(
+            f"{UPSTREAM_BASE_URL}/chat/completions",
+            json=upstream_body,
+            timeout=60,
+            allow_redirects=False,
+        )
         upstream_ms = (time.perf_counter() - t0) * 1000.0
+        if 300 <= resp.status_code < 400:
+            return jsonify({"error": {"message": "Upstream redirects are prohibited"}, "firewall": fw_meta}), 502
+        if "text/event-stream" in resp.headers.get("content-type", "").lower():
+            return jsonify({"error": {"message": "Unexpected streaming SSE upstream response rejected"}, "firewall": fw_meta}), 502
+        if len(resp.content) > 524_288:
+            return jsonify({"error": {"message": "Upstream response exceeds size limit"}, "firewall": fw_meta}), 502
         if resp.status_code != 200:
-            return jsonify({"error": {"message": resp.text}, "firewall": fw_meta}), resp.status_code
+            return jsonify({"error": {"message": f"Upstream returned HTTP {resp.status_code}"}, "firewall": fw_meta}), 502 if resp.status_code >= 500 else resp.status_code
         data = resp.json()
         leaked = False
         if data.get("choices"):

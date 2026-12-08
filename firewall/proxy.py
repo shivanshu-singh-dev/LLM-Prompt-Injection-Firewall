@@ -25,6 +25,7 @@ from firewall.admin_auth import ADMIN_COOKIE_NAME, AdminAuthError, AdminAuthMana
 from firewall.audit_log import FirewallAuditLogger
 from firewall.auth import AuthenticationError, FirewallAuthManager, build_upstream_headers
 from firewall.console_api import (
+    MAX_TOTAL_PROMPT_CHARS,
     PROJECT_ROOT,
     ScannerJobManager,
     inspect_all_messages,
@@ -38,7 +39,7 @@ from firewall.json_pointer import get_by_pointer
 from firewall.output_policy import OutputPolicyEngine
 from firewall.quotas import QuotaEnforcer, QuotaExceededError, estimate_request_tokens
 from firewall.rate_limiter import BlockRateLimiter
-from firewall.registry import FirewallRegistry
+from firewall.registry import FirewallRegistry, RegistryError
 from firewall.ssrf import SSRFViolationError, create_safe_async_client, validate_target_url
 from firewall.tool_guard import ToolSecurityError, inspect_response_tool_calls, validate_request_tools
 
@@ -597,6 +598,22 @@ def _authorize_demo_caller(request: Request) -> None:
     raise AdminAuthError("Demo access requires admin authentication or local loopback access", 401)
 
 
+@app.exception_handler(RegistryError)
+async def handle_registry_error(request: Request, exc: RegistryError):
+    """Fail-closed sanitized handler for registry corruption/unavailability (no path/SQL leakage)."""
+    return JSONResponse(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        content={"error": {"message": "Firewall configuration registry unavailable or corrupted.", "type": "registry_error"}},
+    )
+
+
+def _validate_session_id_header(raw_val: str) -> str:
+    cleaned = str(raw_val or "").strip()
+    if len(cleaned) > 128 or any(ord(ch) < 32 for ch in cleaned):
+        raise ValueError("Invalid X-Session-ID header (exceeds 128 chars or contains control characters)")
+    return cleaned
+
+
 @app.post("/api/demo/reset")
 async def demo_reset_session(request: Request):
     try:
@@ -617,15 +634,38 @@ async def demo_chat(request: Request):
     except AdminAuthError as exc:
         return JSONResponse(status_code=exc.status_code, content={"error": exc.message})
 
+    if "application/json" not in request.headers.get("content-type", "").lower():
+        return JSONResponse(status_code=415, content={"error": {"message": "Content-Type must be application/json"}})
+
+    demo_max_req_bytes = 102_400
+    cl = request.headers.get("content-length")
+    if cl and cl.isdigit() and int(cl) > demo_max_req_bytes:
+        return JSONResponse(status_code=413, content={"error": {"message": f"Request body exceeds limit ({demo_max_req_bytes})"}})
+
+    raw_bytes = await request.body()
+    if len(raw_bytes) > demo_max_req_bytes:
+        return JSONResponse(status_code=413, content={"error": {"message": f"Request body exceeds limit ({demo_max_req_bytes})"}})
+
     try:
-        body = await request.json()
-        normalized_msgs = _normalize_openai_messages((body or {}).get("messages"))
+        body = json.loads(raw_bytes.decode("utf-8"))
+        if not isinstance(body, dict):
+            raise ValueError("JSON request body must be an object")
+        if body.get("stream") is True:
+            return JSONResponse(
+                status_code=400,
+                content={"error": {"message": "Streaming (stream=true) is disabled on the demo endpoint.", "type": "unsupported_parameter"}},
+            )
+        validate_request_tools(body, allowed_tools=[])
+        normalized_msgs = _normalize_openai_messages(body.get("messages"))
+    except ToolSecurityError as exc:
+        return JSONResponse(status_code=exc.status_code, content={"error": {"message": exc.message, "type": "tool_policy_violation"}})
     except Exception as exc:
         return JSONResponse(status_code=400, content={"error": {"message": str(exc)}})
 
     ok, err_msg = validate_chat_payload(normalized_msgs)
     if not ok:
-        return JSONResponse(status_code=400, content={"error": {"message": err_msg}})
+        status_code = 413 if "exceeds" in (err_msg or "") else 400
+        return JSONResponse(status_code=status_code, content={"error": {"message": err_msg}})
 
     req_id = str(uuid.uuid4())
     client_ip = resolve_client_ip(request)
@@ -691,10 +731,27 @@ async def demo_chat(request: Request):
         return JSONResponse(status_code=503, content={"error": {"message": "Could not connect to local Ollama."}, "firewall": fw_meta})
 
     upstream_ms = (time.perf_counter() - t0) * 1000.0
+    if 300 <= upstream_resp.status_code < 400:
+        return JSONResponse(status_code=502, content={"error": {"message": "Upstream HTTP redirects are prohibited"}})
     if "text/event-stream" in upstream_resp.headers.get("content-type", "").lower():
         return JSONResponse(status_code=502, content={"error": {"message": "Unexpected streaming upstream response"}})
+    if len(upstream_resp.content) > 524_288:
+        return JSONResponse(status_code=502, content={"error": {"message": "Upstream demo response exceeds byte limit"}})
+    if upstream_resp.status_code != 200:
+        return JSONResponse(status_code=502 if upstream_resp.status_code >= 500 else upstream_resp.status_code, content={"error": {"message": f"Upstream returned HTTP {upstream_resp.status_code}"}})
 
-    data = upstream_resp.json()
+    try:
+        data = upstream_resp.json()
+        if not isinstance(data, dict):
+            raise ValueError("Upstream JSON response must be an object")
+    except Exception:
+        return JSONResponse(status_code=502, content={"error": {"message": "Malformed JSON response from upstream"}})
+
+    try:
+        inspect_response_tool_calls(data, allowed_tools=[], output_policy=output_policy)
+    except ToolSecurityError as exc:
+        return JSONResponse(status_code=exc.status_code, content={"error": {"message": exc.message}, "firewall": fw_meta})
+
     policy_res = output_policy.inspect_payload(data)
     if policy_res.action == "block":
         return JSONResponse(status_code=403, content={"error": {"message": "Blocked by output security policy"}, "firewall": fw_meta})
@@ -754,12 +811,19 @@ async def _execute_gateway_request(request: Request, expected_protocol: str) -> 
             content={"error": {"message": f"Target '{target.target_id}' requires protocol '{target.protocol}'", "type": "invalid_request_error"}},
         )
 
-    # 2. Content-Type & body size validation
+    # 2. Content-Type & body size validation (check Content-Length before buffering body)
     content_type = request.headers.get("content-type", "").lower()
     if "application/json" not in content_type:
         return JSONResponse(
             status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
             content={"error": {"message": "Content-Type must be application/json", "type": "invalid_request_error"}},
+        )
+
+    content_length = request.headers.get("content-length")
+    if content_length and content_length.isdigit() and int(content_length) > app_rec.max_request_bytes:
+        return JSONResponse(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            content={"error": {"message": f"Request body exceeds max_request_bytes ({app_rec.max_request_bytes})", "type": "invalid_request_error"}},
         )
 
     raw_bytes = await request.body()
@@ -795,6 +859,11 @@ async def _execute_gateway_request(request: Request, expected_protocol: str) -> 
         return JSONResponse(
             status_code=status.HTTP_400_BAD_REQUEST,
             content={"error": {"message": "Field 'model' is required", "type": "invalid_request_error"}},
+        )
+    if requested_model is None and ("*" not in app_rec.allowed_models or "*" not in target.allowed_models):
+        return JSONResponse(
+            status_code=status.HTTP_403_FORBIDDEN,
+            content={"error": {"message": "Field 'model' is required when model allowlist is restricted", "type": "model_not_authorized"}},
         )
 
     if requested_model is not None:
@@ -835,8 +904,14 @@ async def _execute_gateway_request(request: Request, expected_protocol: str) -> 
             extracted = get_by_pointer(body, target.input_path)
             if not isinstance(extracted, str) or not extracted.strip():
                 raise ValueError(f"input_path '{target.input_path}' must resolve to a non-empty string")
+            if len(extracted) > MAX_TOTAL_PROMPT_CHARS:
+                return JSONResponse(
+                    status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                    content={"error": {"message": f"Input exceeds limit ({MAX_TOTAL_PROMPT_CHARS} chars)", "type": "invalid_request_error"}},
+                )
             validate_request_tools(body, app_rec.allowed_tools)
             prompt_for_est = extracted
+        raw_session_id = _validate_session_id_header(request.headers.get("X-Session-ID", client_ip))
     except ToolSecurityError as exc:
         return JSONResponse(
             status_code=exc.status_code,
@@ -876,7 +951,6 @@ async def _execute_gateway_request(request: Request, expected_protocol: str) -> 
     try:
         # 7. Inbound L1-L3 inspection with app-scoped session isolation
         stats["total_requests"] += 1
-        raw_session_id = request.headers.get("X-Session-ID", client_ip)
         scoped_session_id = f"{app_rec.app_id}:{raw_session_id}"
         fail_open_used = False
 

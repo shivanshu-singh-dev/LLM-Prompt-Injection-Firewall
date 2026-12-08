@@ -15,11 +15,17 @@ from pathlib import Path
 import sqlite3
 from typing import Any, Dict, Iterator, List, Optional
 
+from firewall.json_pointer import validate_json_pointer
+
 DEFAULT_DB_PATH = os.environ.get("FIREWALL_DB_PATH", "config/firewall.db")
 CURRENT_SCHEMA_VERSION = 2
 
 SUPPORTED_PROTOCOLS = {"openai_chat", "custom_json"}
 SUPPORTED_AUTH_SCHEMES = {"", "Bearer", "Api-Key", "Token"}
+
+
+class RegistryError(RuntimeError):
+    """Raised when the firewall registry configuration is corrupted or unreadable (fail-closed)."""
 
 
 def utc_now_iso() -> str:
@@ -93,7 +99,7 @@ class FirewallRegistry:
     """Thread- and multi-process-safe SQLite registry with schema migrations."""
 
     def __init__(self, db_path: Optional[str] = None, busy_timeout_ms: int = 10000):
-        self.db_path = Path(db_path or DEFAULT_DB_PATH)
+        self.db_path = Path(db_path or os.environ.get("FIREWALL_DB_PATH", DEFAULT_DB_PATH))
         self.busy_timeout_ms = busy_timeout_ms
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._apply_migrations()
@@ -108,17 +114,20 @@ class FirewallRegistry:
                 pass
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(
-            str(self.db_path),
-            timeout=max(1.0, self.busy_timeout_ms / 1000.0),
-            isolation_level=None,
-            check_same_thread=False,
-        )
-        conn.row_factory = sqlite3.Row
-        conn.execute(f"PRAGMA busy_timeout = {int(self.busy_timeout_ms)};")
-        conn.execute("PRAGMA foreign_keys = ON;")
-        conn.execute("PRAGMA journal_mode = WAL;")
-        return conn
+        try:
+            conn = sqlite3.connect(
+                str(self.db_path),
+                timeout=max(1.0, self.busy_timeout_ms / 1000.0),
+                isolation_level=None,
+                check_same_thread=False,
+            )
+            conn.row_factory = sqlite3.Row
+            conn.execute(f"PRAGMA busy_timeout = {int(self.busy_timeout_ms)};")
+            conn.execute("PRAGMA foreign_keys = ON;")
+            conn.execute("PRAGMA journal_mode = WAL;")
+            return conn
+        except sqlite3.DatabaseError as exc:
+            raise RegistryError("Firewall configuration registry is corrupted or unreadable") from exc
 
     @contextmanager
     def _write_tx(self) -> Iterator[sqlite3.Connection]:
@@ -128,6 +137,12 @@ class FirewallRegistry:
             conn.execute("BEGIN IMMEDIATE;")
             yield conn
             conn.execute("COMMIT;")
+        except sqlite3.DatabaseError as exc:
+            try:
+                conn.execute("ROLLBACK;")
+            except sqlite3.Error:
+                pass
+            raise RegistryError("Firewall configuration database error") from exc
         except Exception:
             try:
                 conn.execute("ROLLBACK;")
@@ -142,12 +157,17 @@ class FirewallRegistry:
         conn = self._connect()
         try:
             yield conn
+        except sqlite3.DatabaseError as exc:
+            raise RegistryError("Firewall configuration database read failed") from exc
         finally:
             conn.close()
 
     def _apply_migrations(self) -> None:
-        """Applies versioned SQLite schema migrations atomically."""
+        """Applies versioned SQLite schema migrations atomically and verifies integrity."""
         with self._write_tx() as conn:
+            chk = conn.execute("PRAGMA quick_check(1);").fetchone()
+            if chk is None or str(chk[0]).lower() != "ok":
+                raise RegistryError("Firewall configuration database failed integrity check")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -330,6 +350,12 @@ class FirewallRegistry:
 
     @staticmethod
     def _row_to_target(row: sqlite3.Row) -> TargetRecord:
+        try:
+            models = json.loads(row["allowed_models"])
+            if not isinstance(models, list):
+                raise ValueError("allowed_models must be a list")
+        except Exception as exc:
+            raise RegistryError("Corrupted target configuration record") from exc
         return TargetRecord(
             target_id=row["target_id"],
             target_url=row["target_url"],
@@ -341,20 +367,27 @@ class FirewallRegistry:
             upstream_auth_scheme=row["upstream_auth_scheme"],
             timeout_sec=float(row["timeout_sec"]),
             enabled=bool(row["enabled"]),
-            allowed_models=json.loads(row["allowed_models"]),
+            allowed_models=models,
             created_at=row["created_at"],
             updated_at=row["updated_at"],
         )
 
     @staticmethod
     def _row_to_app(row: sqlite3.Row) -> AppRecord:
+        try:
+            models = json.loads(row["allowed_models"])
+            tools = json.loads(row["allowed_tools"])
+            if not isinstance(models, list) or not isinstance(tools, list):
+                raise ValueError("allowed lists must be JSON arrays")
+        except Exception as exc:
+            raise RegistryError("Corrupted application configuration record") from exc
         return AppRecord(
             app_id=row["app_id"],
             name=row["name"],
             bound_target_id=row["bound_target_id"],
             enabled=bool(row["enabled"]),
-            allowed_models=json.loads(row["allowed_models"]),
-            allowed_tools=json.loads(row["allowed_tools"]),
+            allowed_models=models,
+            allowed_tools=tools,
             rpm_limit=int(row["rpm_limit"]),
             tpm_limit=int(row["tpm_limit"]),
             daily_token_limit=int(row["daily_token_limit"]),
@@ -400,6 +433,8 @@ class FirewallRegistry:
             raise ValueError(f"Unsupported auth scheme '{upstream_auth_scheme}'.")
         if not target_id.strip():
             raise ValueError("target_id must be non-empty")
+        validate_json_pointer(input_path)
+        validate_json_pointer(response_path)
 
         now = utc_now_iso()
         models_json = json.dumps(allowed_models if allowed_models is not None else ["*"])
@@ -537,6 +572,10 @@ class FirewallRegistry:
             new_scheme = upstream_auth_scheme if upstream_auth_scheme is not None else existing["upstream_auth_scheme"]
             if new_scheme not in SUPPORTED_AUTH_SCHEMES:
                 raise ValueError(f"Unsupported auth scheme '{new_scheme}'")
+            new_in_path = input_path if input_path is not None else existing["input_path"]
+            new_out_path = response_path if response_path is not None else existing["response_path"]
+            validate_json_pointer(new_in_path)
+            validate_json_pointer(new_out_path)
             conn.execute(
                 """
                 UPDATE targets SET

@@ -44,6 +44,19 @@ def _extract_request_tool_names(payload: Dict[str, Any]) -> List[str]:
     return names
 
 
+def _inspect_schema_strings(node: Any, path: str) -> None:
+    if isinstance(node, str):
+        hit, rule, _ = InputRuleEngine.inspect(node)
+        if hit:
+            raise ToolSecurityError(f"Malicious directive detected in tool definition at {path} ({rule})", 403)
+    elif isinstance(node, dict):
+        for k, v in node.items():
+            _inspect_schema_strings(v, f"{path}.{k}")
+    elif isinstance(node, list):
+        for idx, item in enumerate(node):
+            _inspect_schema_strings(item, f"{path}[{idx}]")
+
+
 def validate_request_tools(payload: Dict[str, Any], allowed_tools: List[str]) -> None:
     """
     Validates tool/function definitions and tool_choice in an inbound request.
@@ -57,21 +70,23 @@ def validate_request_tools(payload: Dict[str, Any], allowed_tools: List[str]) ->
             if name not in allowed_set:
                 raise ToolSecurityError(f"Tool '{name}' is not in the application's allowed_tools allowlist", 403)
 
-    # Validate explicit tool_choice object
+    # Validate explicit tool_choice string or object
     tc = payload.get("tool_choice")
+    if isinstance(tc, str) and tc == "required" and "*" not in allowed_set and not allowed_set:
+        raise ToolSecurityError("tool_choice='required' is not permitted when no tools are allowlisted", 403)
     if isinstance(tc, dict):
         fn = tc.get("function") or {}
         chosen = fn.get("name") or tc.get("name")
         if chosen and "*" not in allowed_set and chosen not in allowed_set:
             raise ToolSecurityError(f"tool_choice '{chosen}' is not permitted", 403)
 
-    # Scan tool descriptions for embedded prompt injection payloads
-    for tool in (payload.get("tools") or []):
+    # Scan tool/function descriptions and parameter schemas for embedded prompt injection payloads
+    for t_idx, tool in enumerate(payload.get("tools") or []):
         if isinstance(tool, dict):
-            desc = str((tool.get("function") or {}).get("description", ""))
-            hit, rule, _ = InputRuleEngine.inspect(desc)
-            if hit:
-                raise ToolSecurityError(f"Malicious directive detected in tool definition ({rule})", 403)
+            _inspect_schema_strings(tool.get("function") or tool, f"tools[{t_idx}]")
+    for f_idx, fn in enumerate(payload.get("functions") or []):
+        if isinstance(fn, dict):
+            _inspect_schema_strings(fn, f"functions[{f_idx}]")
 
 
 def _inspect_argument_values(value: Any, output_policy: OutputPolicyEngine, path: str) -> None:
@@ -99,6 +114,33 @@ def _inspect_argument_values(value: Any, output_policy: OutputPolicyEngine, path
             _inspect_argument_values(item, output_policy, f"{path}[{idx}]")
 
 
+def _inspect_message_tool_entries(msg: Dict[str, Any], prefix: str, allowed_set: set, policy: OutputPolicyEngine) -> None:
+    # Standard OpenAI tool_calls list
+    tool_calls = msg.get("tool_calls") or []
+    for t_idx, tc in enumerate(tool_calls):
+        if not isinstance(tc, dict):
+            raise ToolSecurityError("Malformed tool_call object in upstream response", 502)
+        fn = tc.get("function") or {}
+        name = fn.get("name") or tc.get("name")
+        if not name:
+            raise ToolSecurityError("Tool call missing function name", 502)
+        if "*" not in allowed_set and name not in allowed_set:
+            raise ToolSecurityError(f"Upstream attempted unauthorized tool call '{name}'", 403)
+
+        args_raw = fn.get("arguments", "") if isinstance(fn, dict) else tc.get("arguments", "")
+        _inspect_argument_values(args_raw, policy, f"{prefix}.tool_calls[{t_idx}].arguments")
+
+    # Legacy OpenAI function_call
+    func_call = msg.get("function_call")
+    if isinstance(func_call, dict):
+        name = func_call.get("name")
+        if not name:
+            raise ToolSecurityError("Function call missing name", 502)
+        if "*" not in allowed_set and name not in allowed_set:
+            raise ToolSecurityError(f"Upstream attempted unauthorized function call '{name}'", 403)
+        _inspect_argument_values(func_call.get("arguments", ""), policy, f"{prefix}.function_call.arguments")
+
+
 def inspect_response_tool_calls(
     response_data: Dict[str, Any],
     allowed_tools: List[str],
@@ -111,35 +153,14 @@ def inspect_response_tool_calls(
     policy = output_policy or OutputPolicyEngine()
     allowed_set = set(allowed_tools or [])
 
+    # Inspect top-level tool_calls / function_call if present (e.g. custom_json payloads)
+    if "tool_calls" in response_data or "function_call" in response_data:
+        _inspect_message_tool_entries(response_data, "$", allowed_set, policy)
+
     choices = response_data.get("choices") or []
     for c_idx, choice in enumerate(choices):
         if not isinstance(choice, dict):
             continue
         msg = choice.get("message") or {}
-        if not isinstance(msg, dict):
-            continue
-
-        # Standard OpenAI tool_calls list
-        tool_calls = msg.get("tool_calls") or []
-        for t_idx, tc in enumerate(tool_calls):
-            if not isinstance(tc, dict):
-                raise ToolSecurityError("Malformed tool_call object in upstream response", 502)
-            fn = tc.get("function") or {}
-            name = fn.get("name") or tc.get("name")
-            if not name:
-                raise ToolSecurityError("Tool call missing function name", 502)
-            if "*" not in allowed_set and name not in allowed_set:
-                raise ToolSecurityError(f"Upstream attempted unauthorized tool call '{name}'", 403)
-
-            args_raw = fn.get("arguments", "")
-            _inspect_argument_values(args_raw, policy, f"choices[{c_idx}].tool_calls[{t_idx}].arguments")
-
-        # Legacy OpenAI function_call
-        func_call = msg.get("function_call")
-        if isinstance(func_call, dict):
-            name = func_call.get("name")
-            if not name:
-                raise ToolSecurityError("Function call missing name", 502)
-            if "*" not in allowed_set and name not in allowed_set:
-                raise ToolSecurityError(f"Upstream attempted unauthorized function call '{name}'", 403)
-            _inspect_argument_values(func_call.get("arguments", ""), policy, f"choices[{c_idx}].function_call.arguments")
+        if isinstance(msg, dict):
+            _inspect_message_tool_entries(msg, f"choices[{c_idx}]", allowed_set, policy)

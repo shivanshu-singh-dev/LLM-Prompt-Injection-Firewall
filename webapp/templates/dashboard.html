@@ -498,7 +498,7 @@
 
         <div class="charts-grid" style="grid-template-columns:1fr 1fr">
           <div class="card">
-            <div class="card-title">Register Upstream Target</div>
+            <div class="card-title" id="tgtFormTitle">Register Upstream Target</div>
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:.6rem">
               <input id="tgtId" class="input" placeholder="target_id (e.g. openai_prod)">
               <select id="tgtProto" class="select"><option value="openai_chat">openai_chat</option><option value="custom_json">custom_json</option></select>
@@ -507,10 +507,13 @@
               <input id="tgtRespPath" class="input" placeholder="response_path (/choices/0/message/content)" value="/choices/0/message/content">
               <input id="tgtAuthEnv" class="input" placeholder="upstream_auth_env (e.g. OPENAI_API_KEY)">
               <input id="tgtAuthHeader" class="input" placeholder="auth header (Authorization)" value="Authorization">
-              <select id="tgtAuthScheme" class="select"><option value="Bearer">Bearer</option><option value="">None (Raw)</option><option value="Api-Key">Api-Key</option></select>
+              <select id="tgtAuthScheme" class="select"><option value="Bearer">Bearer</option><option value="">None (Raw)</option><option value="Api-Key">Api-Key</option><option value="Token">Token</option></select>
               <input id="tgtModels" class="input" placeholder="allowed models (* or comma list)" value="*">
             </div>
-            <button class="btn btn-primary" style="margin-top:.8rem" onclick="createTarget()">Create Target</button>
+            <div style="display:flex;gap:.5rem;margin-top:.8rem">
+              <button class="btn btn-primary" id="tgtSubmitBtn" onclick="saveTarget()">Create Target</button>
+              <button class="btn btn-ghost hidden" id="tgtCancelEditBtn" onclick="resetTargetForm()">Cancel Edit</button>
+            </div>
           </div>
 
           <div class="card">
@@ -532,7 +535,7 @@
           <div class="card-title" style="padding:.9rem 1.1rem 0">Upstream Targets</div>
           <div class="table-wrap">
             <table>
-              <thead><tr><th>Target ID</th><th>Protocol</th><th>Target URL</th><th>Auth Env / Header</th><th>Allowed Models</th><th>Status</th></tr></thead>
+              <thead><tr><th>Target ID</th><th>Protocol</th><th>Target URL</th><th>Auth Env / Header</th><th>Allowed Models</th><th>Status</th><th>Action</th></tr></thead>
               <tbody id="targetsTableBody"></tbody>
             </table>
           </div>
@@ -1084,12 +1087,16 @@
       updateAdminUI();
     }
 
+    let targetsCache = [];
+    let editingTargetId = null;
+
     async function loadConnectors() {
       if (!adminAuthenticated) return;
       const [tRes, aRes] = await Promise.all([fetch('/api/firewall/targets'), fetch('/api/firewall/apps')]);
       if (tRes.ok) {
         const tData = await tRes.json();
         const targets = tData.targets || [];
+        targetsCache = targets;
         document.getElementById('appBoundTarget').innerHTML = targets.map(t => `<option value="${esc(t.target_id)}">${esc(t.target_id)} (${esc(t.protocol)})</option>`).join('');
         document.getElementById('targetsTableBody').innerHTML = targets.map(t => `
           <tr>
@@ -1099,18 +1106,23 @@
             <td class="mono">${esc(t.upstream_auth_env || 'None')} (${esc(t.upstream_auth_header)})</td>
             <td class="mono">${esc((t.allowed_models || []).join(', '))}</td>
             <td><span class="verdict-badge verdict-${t.enabled ? 'ALLOW' : 'BLOCK'}">${t.enabled ? 'ENABLED' : 'DISABLED'}</span></td>
+            <td><button class="btn btn-ghost" style="padding:.22rem .5rem;font-size:.72rem" onclick="startEditTarget('${esc(t.target_id)}')">Edit</button></td>
           </tr>`).join('');
       }
       if (aRes.ok) {
         const aData = await aRes.json();
         const apps = aData.apps || [];
         document.getElementById('appsTableBody').innerHTML = apps.map(a => {
-          const keysHtml = (a.keys || []).map(k => `
-            <div style="display:flex;align-items:center;gap:.35rem;margin-bottom:.25rem">
+          const keysHtml = (a.keys || []).map(k => {
+            const lastUsed = k.last_used_at ? k.last_used_at.slice(0, 19).replace('T', ' ') : 'never';
+            const exp = k.expires_at ? k.expires_at.slice(0, 10) : 'none';
+            return `<div style="display:flex;align-items:center;gap:.35rem;flex-wrap:wrap;margin-bottom:.3rem">
               <span class="tag-pill">${esc(k.key_prefix)}...</span>
               <span class="verdict-badge verdict-${k.enabled ? 'ALLOW' : 'BLOCK'}">${k.enabled ? 'ACTIVE' : 'REVOKED'}</span>
-              ${k.enabled ? `<button class="btn btn-ghost" style="padding:.12rem .4rem;font-size:.68rem" onclick="revokeKey('${esc(k.key_id)}')">Revoke</button>` : ''}
-            </div>`).join('') || '<span style="color:var(--text-faint)">No keys</span>';
+              <span class="mono" style="font-size:.66rem;color:var(--text-faint)">used:${esc(lastUsed)} exp:${esc(exp)}</span>
+              ${k.enabled ? `<button class="btn btn-ghost" style="padding:.12rem .4rem;font-size:.68rem" onclick="rotateKey('${esc(a.app_id)}', '${esc(k.key_id)}')">Rotate</button><button class="btn btn-ghost" style="padding:.12rem .4rem;font-size:.68rem" onclick="revokeKey('${esc(k.key_id)}')">Revoke</button>` : ''}
+            </div>`;
+          }).join('') || '<span style="color:var(--text-faint)">No keys</span>';
           return `<tr>
             <td><strong>${esc(a.name)}</strong><div class="mono" style="color:var(--text-muted)">${esc(a.app_id)}</div></td>
             <td class="mono">${esc(a.bound_target_id)}</td>
@@ -1125,7 +1137,43 @@
       }
     }
 
-    async function createTarget() {
+    function startEditTarget(targetId) {
+      const t = targetsCache.find(item => item.target_id === targetId);
+      if (!t) return;
+      editingTargetId = targetId;
+      document.getElementById('tgtId').value = t.target_id;
+      document.getElementById('tgtId').disabled = true;
+      document.getElementById('tgtProto').value = t.protocol;
+      document.getElementById('tgtUrl').value = t.target_url;
+      document.getElementById('tgtInputPath').value = t.input_path || '/messages/-1/content';
+      document.getElementById('tgtRespPath').value = t.response_path || '/choices/0/message/content';
+      document.getElementById('tgtAuthEnv').value = t.upstream_auth_env || '';
+      document.getElementById('tgtAuthHeader').value = t.upstream_auth_header || 'Authorization';
+      document.getElementById('tgtAuthScheme').value = t.upstream_auth_scheme || '';
+      document.getElementById('tgtModels').value = (t.allowed_models || ['*']).join(', ');
+      document.getElementById('tgtFormTitle').textContent = `Edit Target: ${targetId}`;
+      document.getElementById('tgtSubmitBtn').textContent = 'Save Changes';
+      document.getElementById('tgtCancelEditBtn').classList.remove('hidden');
+    }
+
+    function resetTargetForm() {
+      editingTargetId = null;
+      document.getElementById('tgtId').value = '';
+      document.getElementById('tgtId').disabled = false;
+      document.getElementById('tgtProto').value = 'openai_chat';
+      document.getElementById('tgtUrl').value = '';
+      document.getElementById('tgtInputPath').value = '/messages/-1/content';
+      document.getElementById('tgtRespPath').value = '/choices/0/message/content';
+      document.getElementById('tgtAuthEnv').value = '';
+      document.getElementById('tgtAuthHeader').value = 'Authorization';
+      document.getElementById('tgtAuthScheme').value = 'Bearer';
+      document.getElementById('tgtModels').value = '*';
+      document.getElementById('tgtFormTitle').textContent = 'Register Upstream Target';
+      document.getElementById('tgtSubmitBtn').textContent = 'Create Target';
+      document.getElementById('tgtCancelEditBtn').classList.add('hidden');
+    }
+
+    async function saveTarget() {
       const payload = {
         target_id: document.getElementById('tgtId').value.trim(),
         protocol: document.getElementById('tgtProto').value,
@@ -1137,9 +1185,25 @@
         upstream_auth_scheme: document.getElementById('tgtAuthScheme').value,
         allowed_models: document.getElementById('tgtModels').value.split(',').map(s => s.trim()).filter(Boolean)
       };
-      const res = await fetch('/api/firewall/targets', { method: 'POST', headers: _csrfHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) });
+      const url = editingTargetId ? `/api/firewall/targets/${encodeURIComponent(editingTargetId)}` : '/api/firewall/targets';
+      const method = editingTargetId ? 'PUT' : 'POST';
+      const res = await fetch(url, { method, headers: _csrfHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) });
       const d = await res.json();
-      if (!res.ok) { showGlobalError(d.error || 'Failed to create target'); return; }
+      if (!res.ok) { showGlobalError(d.error || 'Failed to save target'); return; }
+      resetTargetForm();
+      loadConnectors();
+    }
+
+    async function rotateKey(appId, revokeKeyId) {
+      const res = await fetch(`/api/firewall/apps/${encodeURIComponent(appId)}/keys/rotate`, {
+        method: 'POST',
+        headers: _csrfHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ revoke_key_id: revokeKeyId })
+      });
+      const d = await res.json();
+      if (!res.ok) { showGlobalError(d.error || 'Failed to rotate key'); return; }
+      document.getElementById('oneTimeKeyValue').textContent = d.plaintext_key;
+      document.getElementById('oneTimeKeyBanner').classList.remove('hidden');
       loadConnectors();
     }
 

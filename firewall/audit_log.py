@@ -22,8 +22,9 @@ from typing import Any, Dict, List, Optional
 class FirewallAuditLogger:
     """Thread-safe sanitized JSONL + optional SQLite audit logger."""
 
-    def __init__(self, log_file: str = "logs/firewall_audit.jsonl", registry: Optional[Any] = None):
-        self.log_path = Path(log_file)
+    def __init__(self, log_file: Optional[str] = None, registry: Optional[Any] = None):
+        resolved_log = log_file or os.environ.get("FIREWALL_AUDIT_LOG_FILE", "logs/firewall_audit.jsonl")
+        self.log_path = Path(resolved_log)
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         self.registry = registry
         self._queue: "queue.Queue[Optional[Dict[str, Any]]]" = queue.Queue()

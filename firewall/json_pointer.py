@@ -8,11 +8,16 @@ without executing arbitrary expressions or user-supplied code.
 from typing import Any, List
 
 
-def _parse_pointer(pointer: str) -> List[str]:
+def validate_json_pointer(pointer: str) -> List[str]:
+    """Validates and parses a safe RFC 6901 JSON Pointer without code execution."""
     if not isinstance(pointer, str) or not pointer.startswith("/"):
         raise ValueError(f"Invalid JSON Pointer '{pointer}'; must start with '/'")
     raw_tokens = pointer.lstrip("/").split("/")
     return [tok.replace("~1", "/").replace("~0", "~") for tok in raw_tokens]
+
+
+def _parse_pointer(pointer: str) -> List[str]:
+    return validate_json_pointer(pointer)
 
 
 def get_by_pointer(data: Any, pointer: str) -> Any:
