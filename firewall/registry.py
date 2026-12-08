@@ -16,7 +16,7 @@ import sqlite3
 from typing import Any, Dict, Iterator, List, Optional
 
 DEFAULT_DB_PATH = os.environ.get("FIREWALL_DB_PATH", "config/firewall.db")
-CURRENT_SCHEMA_VERSION = 1
+CURRENT_SCHEMA_VERSION = 2
 
 SUPPORTED_PROTOCOLS = {"openai_chat", "custom_json"}
 SUPPORTED_AUTH_SCHEMES = {"", "Bearer", "Api-Key", "Token"}
@@ -219,6 +219,70 @@ class FirewallRegistry:
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_api_keys_hash ON api_keys(key_hash);")
                 conn.execute(
                     "INSERT INTO schema_migrations (version, applied_at) VALUES (1, ?);",
+                    (utc_now_iso(),),
+                )
+
+            if current_version < 2:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS quota_usage (
+                        app_id TEXT NOT NULL REFERENCES apps(app_id) ON DELETE CASCADE,
+                        window_type TEXT NOT NULL CHECK(window_type IN ('rpm', 'tpm', 'daily')),
+                        window_key TEXT NOT NULL,
+                        requests_count INTEGER NOT NULL DEFAULT 0,
+                        tokens_reserved INTEGER NOT NULL DEFAULT 0,
+                        tokens_actual INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY (app_id, window_type, window_key)
+                    );
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS concurrency_leases (
+                        lease_id TEXT PRIMARY KEY,
+                        app_id TEXT NOT NULL REFERENCES apps(app_id) ON DELETE CASCADE,
+                        expires_at REAL NOT NULL,
+                        created_at REAL NOT NULL
+                    );
+                    """
+                )
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_leases_app_exp ON concurrency_leases(app_id, expires_at);")
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS audit_events (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        request_id TEXT NOT NULL,
+                        timestamp TEXT NOT NULL,
+                        app_id TEXT,
+                        key_id TEXT,
+                        target_id TEXT,
+                        model TEXT,
+                        verdict TEXT,
+                        enforcement_action TEXT,
+                        reason_codes TEXT,
+                        rate_limit_result TEXT,
+                        status_code INTEGER,
+                        latency_ms REAL,
+                        token_usage INTEGER DEFAULT 0
+                    );
+                    """
+                )
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_app ON audit_events(app_id, timestamp);")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_target ON audit_events(target_id, timestamp);")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_verdict ON audit_events(verdict, timestamp);")
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS admin_sessions (
+                        session_id TEXT PRIMARY KEY,
+                        csrf_token TEXT NOT NULL,
+                        expires_at TEXT NOT NULL,
+                        revoked_at TEXT,
+                        created_at TEXT NOT NULL
+                    );
+                    """
+                )
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (2, ?);",
                     (utc_now_iso(),),
                 )
 
@@ -448,6 +512,56 @@ class FirewallRegistry:
                 (1 if enabled else 0, utc_now_iso(), app_id),
             )
             return cur.rowcount > 0
+
+    def update_target(
+        self,
+        target_id: str,
+        target_url: Optional[str] = None,
+        protocol: Optional[str] = None,
+        input_path: Optional[str] = None,
+        response_path: Optional[str] = None,
+        upstream_auth_env: Optional[str] = None,
+        upstream_auth_header: Optional[str] = None,
+        upstream_auth_scheme: Optional[str] = None,
+        timeout_sec: Optional[float] = None,
+        enabled: Optional[bool] = None,
+        allowed_models: Optional[List[str]] = None,
+    ) -> Optional[TargetRecord]:
+        with self._write_tx() as conn:
+            existing = conn.execute("SELECT * FROM targets WHERE target_id = ?;", (target_id,)).fetchone()
+            if existing is None:
+                return None
+            new_proto = protocol if protocol is not None else existing["protocol"]
+            if new_proto not in SUPPORTED_PROTOCOLS:
+                raise ValueError(f"Unsupported protocol '{new_proto}'")
+            new_scheme = upstream_auth_scheme if upstream_auth_scheme is not None else existing["upstream_auth_scheme"]
+            if new_scheme not in SUPPORTED_AUTH_SCHEMES:
+                raise ValueError(f"Unsupported auth scheme '{new_scheme}'")
+            conn.execute(
+                """
+                UPDATE targets SET
+                    target_url = ?, protocol = ?, input_path = ?, response_path = ?,
+                    upstream_auth_env = ?, upstream_auth_header = ?, upstream_auth_scheme = ?,
+                    timeout_sec = ?, enabled = ?, allowed_models = ?, updated_at = ?
+                WHERE target_id = ?;
+                """,
+                (
+                    target_url.strip() if target_url is not None else existing["target_url"],
+                    new_proto,
+                    input_path if input_path is not None else existing["input_path"],
+                    response_path if response_path is not None else existing["response_path"],
+                    upstream_auth_env if upstream_auth_env is not None else existing["upstream_auth_env"],
+                    upstream_auth_header if upstream_auth_header is not None else existing["upstream_auth_header"],
+                    new_scheme,
+                    float(timeout_sec) if timeout_sec is not None else float(existing["timeout_sec"]),
+                    (1 if enabled else 0) if enabled is not None else int(existing["enabled"]),
+                    json.dumps(allowed_models) if allowed_models is not None else existing["allowed_models"],
+                    utc_now_iso(),
+                    target_id,
+                ),
+            )
+            row = conn.execute("SELECT * FROM targets WHERE target_id = ?;", (target_id,)).fetchone()
+        return self._row_to_target(row)
 
     def insert_api_key(
         self,

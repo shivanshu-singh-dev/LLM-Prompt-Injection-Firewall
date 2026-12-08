@@ -202,9 +202,14 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
           Red-Team Scanner
         </button>
+        <button class="nav-tab" data-tab="connectors" onclick="switchTab('connectors')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+          Connectors
+        </button>
       </nav>
 
       <div class="header-status">
+        <button class="btn btn-ghost" id="adminAuthBtn" onclick="switchTab('connectors')" style="padding:.35rem .7rem;font-size:.73rem">Admin: Locked</button>
         <span class="status-pill" title="Backend Ollama Upstream Status">
           <span class="status-dot" id="ollamaDot"></span>
           <span id="ollamaStatusText">Checking LLM...</span>
@@ -267,13 +272,15 @@
 
       <div class="controls-bar">
         <div class="controls-left">
-          <input type="text" id="logSearch" class="input search-input" placeholder="Search audit logs by prompt or rule..." oninput="renderAuditLogs()">
-          <select id="logVerdictFilter" class="select" onchange="renderAuditLogs()">
+          <input type="text" id="logAppFilter" class="input" placeholder="App ID..." style="width:130px" onchange="loadFirewallOverview()">
+          <input type="text" id="logTargetFilter" class="input" placeholder="Target ID..." style="width:140px" onchange="loadFirewallOverview()">
+          <select id="logVerdictFilter" class="select" onchange="loadFirewallOverview()">
             <option value="ALL">All Verdicts</option>
             <option value="ALLOW">ALLOW</option>
             <option value="FLAG">FLAG</option>
             <option value="BLOCK">BLOCK</option>
           </select>
+          <input type="text" id="logSearch" class="input search-input" placeholder="Filter loaded logs by reason/rule..." oninput="renderAuditLogs()">
         </div>
         <button class="btn btn-ghost" onclick="loadFirewallOverview()">Refresh Logs</button>
       </div>
@@ -284,17 +291,17 @@
             <thead>
               <tr>
                 <th>Time (UTC)</th>
+                <th>App</th>
+                <th>Target</th>
                 <th>Verdict</th>
-                <th>Risk</th>
-                <th>Rule Matched</th>
-                <th>Overhead</th>
-                <th>LLM Latency</th>
-                <th>Canary</th>
-                <th>Prompt Preview</th>
+                <th>Action</th>
+                <th>Reasons</th>
+                <th>Status</th>
+                <th>Latency</th>
               </tr>
             </thead>
             <tbody id="auditTableBody">
-              <tr><td colspan="8" class="empty-state">No firewall traffic recorded yet. Try the Live Chat Demo tab!</td></tr>
+              <tr><td colspan="8" class="empty-state">Sign in as Admin (Connectors tab) to query sanitized firewall audit logs.</td></tr>
             </tbody>
           </table>
         </div>
@@ -453,6 +460,95 @@
         </div>
       </div>
     </section>
+
+    <!-- ================================================================
+         TAB 4: CONNECTORS (TARGETS, APPS, API KEYS & ADMIN AUTH)
+         ================================================================ -->
+    <section id="tab-connectors" class="tab-panel">
+      <div id="adminLoginCard" class="card" style="max-width:460px;margin:2rem auto">
+        <div class="card-title">Administrator Authentication</div>
+        <p style="font-size:.82rem;color:var(--text-muted);margin-bottom:1rem">
+          Sign in with your server-configured admin credential (<code>FIREWALL_ADMIN_PASSWORD_HASH</code> or <code>FIREWALL_ADMIN_KEY</code>). Credentials are never embedded or persisted in the browser.
+        </p>
+        <div style="display:flex;gap:.6rem">
+          <input type="password" id="adminSecretInput" class="input" style="flex:1" placeholder="Enter admin password or key..." onkeydown="if(event.key==='Enter')adminLogin()">
+          <button class="btn btn-primary" onclick="adminLogin()">Sign In</button>
+        </div>
+      </div>
+
+      <div id="connectorsWorkspace" class="hidden" style="display:flex;flex-direction:column;gap:1.5rem">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.75rem">
+          <div>
+            <h2 style="font-size:1.05rem;font-weight:700">Application Connectors &amp; API Keys</h2>
+            <p style="font-size:.78rem;color:var(--text-muted)">Manage server-bound upstream targets, registered applications, quotas, and HMAC API keys.</p>
+          </div>
+          <div style="display:flex;gap:.5rem">
+            <button class="btn btn-ghost" onclick="loadConnectors()">Refresh</button>
+            <button class="btn btn-ghost" onclick="adminLogout()">Sign Out</button>
+          </div>
+        </div>
+
+        <div id="oneTimeKeyBanner" class="alert hidden" style="border-color:var(--allow-border);background:var(--allow-bg);color:var(--allow-text)">
+          <div>
+            <strong>Plaintext API Key (shown once — copy now):</strong>
+            <div class="mono" id="oneTimeKeyValue" style="margin-top:.3rem;user-select:all"></div>
+          </div>
+          <button class="btn btn-ghost" onclick="document.getElementById('oneTimeKeyBanner').classList.add('hidden')">Dismiss</button>
+        </div>
+
+        <div class="charts-grid" style="grid-template-columns:1fr 1fr">
+          <div class="card">
+            <div class="card-title">Register Upstream Target</div>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:.6rem">
+              <input id="tgtId" class="input" placeholder="target_id (e.g. openai_prod)">
+              <select id="tgtProto" class="select"><option value="openai_chat">openai_chat</option><option value="custom_json">custom_json</option></select>
+              <input id="tgtUrl" class="input" style="grid-column:1 / -1" placeholder="https://api.openai.com/v1/chat/completions">
+              <input id="tgtInputPath" class="input" placeholder="input_path (/messages/-1/content)" value="/messages/-1/content">
+              <input id="tgtRespPath" class="input" placeholder="response_path (/choices/0/message/content)" value="/choices/0/message/content">
+              <input id="tgtAuthEnv" class="input" placeholder="upstream_auth_env (e.g. OPENAI_API_KEY)">
+              <input id="tgtAuthHeader" class="input" placeholder="auth header (Authorization)" value="Authorization">
+              <select id="tgtAuthScheme" class="select"><option value="Bearer">Bearer</option><option value="">None (Raw)</option><option value="Api-Key">Api-Key</option></select>
+              <input id="tgtModels" class="input" placeholder="allowed models (* or comma list)" value="*">
+            </div>
+            <button class="btn btn-primary" style="margin-top:.8rem" onclick="createTarget()">Create Target</button>
+          </div>
+
+          <div class="card">
+            <div class="card-title">Register Application</div>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:.6rem">
+              <input id="appId" class="input" placeholder="app_id (e.g. support_bot)">
+              <input id="appName" class="input" placeholder="Display Name">
+              <select id="appBoundTarget" class="select" style="grid-column:1 / -1"></select>
+              <input id="appModels" class="input" placeholder="allowed_models (comma list or *)" value="*">
+              <input id="appTools" class="input" placeholder="allowed_tools (comma list, empty=deny)" value="">
+              <input id="appRpm" class="input" type="number" placeholder="RPM limit" value="60">
+              <input id="appConc" class="input" type="number" placeholder="Max concurrent" value="10">
+            </div>
+            <button class="btn btn-primary" style="margin-top:.8rem" onclick="createApp()">Register App</button>
+          </div>
+        </div>
+
+        <div class="table-card">
+          <div class="card-title" style="padding:.9rem 1.1rem 0">Upstream Targets</div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Target ID</th><th>Protocol</th><th>Target URL</th><th>Auth Env / Header</th><th>Allowed Models</th><th>Status</th></tr></thead>
+              <tbody id="targetsTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="table-card">
+          <div class="card-title" style="padding:.9rem 1.1rem 0">Registered Applications &amp; API Keys</div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>App ID</th><th>Bound Target</th><th>Quotas (RPM / TPM / Conc)</th><th>Keys</th><th>Actions</th></tr></thead>
+              <tbody id="appsTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
   </main>
 
   <script>
@@ -466,6 +562,8 @@
     let chatHistory = [];
     let turnCount = 0;
     let chatSessionId = 'demo-' + Math.random().toString(36).slice(2, 8);
+    let adminAuthenticated = false;
+    let adminCsrfToken = '';
 
     function esc(str) {
       return String(str ?? '')
@@ -498,6 +596,7 @@
       localStorage.setItem('activeTab', name);
       if (name === 'overview') loadFirewallOverview();
       if (name === 'scanner') loadScannerResults();
+      if (name === 'connectors') checkAdminSession();
     }
 
     function showGlobalError(msg) {
@@ -545,7 +644,20 @@
     /* ==================== TAB 1: FIREWALL OVERVIEW ==================== */
     async function loadFirewallOverview() {
       try {
-        const res = await fetch('/api/firewall/logs?limit=150');
+        const params = new URLSearchParams({ limit: '150' });
+        const appF = (document.getElementById('logAppFilter')?.value || '').trim();
+        const tgtF = (document.getElementById('logTargetFilter')?.value || '').trim();
+        const verF = document.getElementById('logVerdictFilter')?.value || 'ALL';
+        if (appF) params.set('app_id', appF);
+        if (tgtF) params.set('target_id', tgtF);
+        if (verF !== 'ALL') params.set('verdict', verF);
+
+        const res = await fetch('/api/firewall/logs?' + params.toString());
+        if (res.status === 401 || res.status === 503) {
+          auditLogs = [];
+          renderAuditLogs(res.status === 503 ? 'Admin auth not configured on server.' : 'Sign in via the Connectors tab to inspect audit logs.');
+          return;
+        }
         const data = await res.json();
         auditLogs = data.logs || [];
         const s = data.summary || {};
@@ -612,31 +724,32 @@
       });
     }
 
-    function renderAuditLogs() {
+    function renderAuditLogs(customMsg) {
       const q = document.getElementById('logSearch').value.toLowerCase().trim();
       const vf = document.getElementById('logVerdictFilter').value;
       const filtered = auditLogs.filter(ev => {
         const matchV = vf === 'ALL' || ev.verdict === vf;
-        const matchQ = !q || (ev.prompt_preview || '').toLowerCase().includes(q) || (ev.rule_matched || '').toLowerCase().includes(q);
+        const reasonsStr = Array.isArray(ev.reason_codes) ? ev.reason_codes.join(',') : (ev.rule_matched || '');
+        const matchQ = !q || reasonsStr.toLowerCase().includes(q) || (ev.app_id || '').toLowerCase().includes(q);
         return matchV && matchQ;
       });
       const tbody = document.getElementById('auditTableBody');
       if (!filtered.length) {
-        tbody.innerHTML = '<tr><td colspan="8" class="empty-state">No audit log events match your filter.</td></tr>';
+        tbody.innerHTML = `<tr><td colspan="8" class="empty-state">${esc(customMsg || 'No audit log events match your filter.')}</td></tr>`;
         return;
       }
       tbody.innerHTML = filtered.map(ev => {
         const ts = (ev.timestamp || '').replace('T', ' ').slice(0, 19);
-        const canary = ev.output_canary_leaked ? '<span class="verdict-badge verdict-BLOCK">REDACTED</span>' : '<span style="color:var(--text-faint)">Clean</span>';
+        const reasons = Array.isArray(ev.reason_codes) && ev.reason_codes.length ? ev.reason_codes.join(', ') : (ev.rule_matched || '—');
         return `<tr>
           <td class="mono" style="color:var(--text-muted)">${esc(ts)}</td>
+          <td class="mono">${esc(ev.app_id || '—')}</td>
+          <td class="mono">${esc(ev.target_id || '—')}</td>
           <td><span class="verdict-badge verdict-${esc(ev.verdict)}">${esc(ev.verdict)}</span></td>
-          <td class="mono">${Number(ev.risk_score || 0).toFixed(3)}</td>
-          <td>${ev.rule_matched ? `<span class="tag-pill">${esc(ev.rule_matched)}</span>` : '<span style="color:var(--text-faint)">—</span>'}</td>
-          <td class="mono">${esc(ev.firewall_overhead_ms ?? 0)} ms</td>
-          <td class="mono">${ev.upstream_latency_ms ? esc(ev.upstream_latency_ms) + ' ms' : '—'}</td>
-          <td>${canary}</td>
-          <td style="max-width:360px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(ev.prompt_preview)}">${esc(ev.prompt_preview)}</td>
+          <td class="mono">${esc(ev.enforcement_action || '—')}</td>
+          <td class="mono">${esc(reasons)}</td>
+          <td class="mono">${esc(ev.status_code ?? 200)}</td>
+          <td class="mono">${esc(ev.latency_ms ?? ev.firewall_overhead_ms ?? 0)} ms</td>
         </tr>`;
       }).join('');
     }
@@ -652,11 +765,17 @@
       box.focus();
     }
 
+    function _csrfHeaders(extra = {}) {
+      const h = { ...extra };
+      if (adminCsrfToken) h['X-CSRF-Token'] = adminCsrfToken;
+      return h;
+    }
+
     async function resetChatSession() {
       try {
-        await fetch('/api/firewall/session/reset', {
+        await fetch('/api/demo/reset', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'X-Session-ID': chatSessionId },
+          headers: _csrfHeaders({ 'Content-Type': 'application/json', 'X-Session-ID': chatSessionId }),
           body: JSON.stringify({ session_id: chatSessionId })
         });
       } catch (e) {}
@@ -709,13 +828,13 @@
       const nextMessages = [...chatHistory, { role: 'user', content: text }];
 
       try {
-        const res = await fetch('/v1/chat/completions', {
+        const res = await fetch('/api/demo/chat', {
           method: 'POST',
-          headers: {
+          headers: _csrfHeaders({
             'Content-Type': 'application/json',
             'X-Session-ID': chatSessionId
-          },
-          body: JSON.stringify({ model, messages: nextMessages, stream: false })
+          }),
+          body: JSON.stringify({ model, messages: nextMessages })
         });
 
         const data = await res.json();
@@ -886,7 +1005,8 @@
       const btn = document.getElementById('scanBtn');
       const txt = document.getElementById('scanBtnText');
       try {
-        const r = await fetch('/api/scan', { method: 'POST' });
+        const r = await fetch('/api/scan', { method: 'POST', headers: _csrfHeaders() });
+        if (r.status === 401 || r.status === 503) { showGlobalError('Sign in as Admin on the Connectors tab to run scans.'); return; }
         if (r.status === 409) { showGlobalError('A scan is already running.'); return; }
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
         btn.disabled = true;
@@ -920,14 +1040,158 @@
       } catch (e) {}
     }
 
+    /* ==================== TAB 4: CONNECTORS & ADMIN ==================== */
+    async function checkAdminSession() {
+      try {
+        const res = await fetch('/api/admin/session');
+        const d = await res.json();
+        adminAuthenticated = !!d.authenticated;
+        adminCsrfToken = d.csrf_token || '';
+        updateAdminUI();
+        if (adminAuthenticated) loadConnectors();
+      } catch (e) {}
+    }
+
+    function updateAdminUI() {
+      const btn = document.getElementById('adminAuthBtn');
+      btn.textContent = adminAuthenticated ? 'Admin: Active' : 'Admin: Locked';
+      document.getElementById('adminLoginCard').classList.toggle('hidden', adminAuthenticated);
+      document.getElementById('connectorsWorkspace').classList.toggle('hidden', !adminAuthenticated);
+    }
+
+    async function adminLogin() {
+      const secret = document.getElementById('adminSecretInput').value;
+      if (!secret) return;
+      const res = await fetch('/api/admin/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: secret })
+      });
+      const d = await res.json();
+      document.getElementById('adminSecretInput').value = '';
+      if (!res.ok) { showGlobalError(d.error || 'Admin login failed'); return; }
+      adminAuthenticated = true;
+      adminCsrfToken = d.csrf_token || '';
+      updateAdminUI();
+      loadConnectors();
+      loadFirewallOverview();
+    }
+
+    async function adminLogout() {
+      await fetch('/api/admin/logout', { method: 'POST', headers: _csrfHeaders() });
+      adminAuthenticated = false;
+      adminCsrfToken = '';
+      updateAdminUI();
+    }
+
+    async function loadConnectors() {
+      if (!adminAuthenticated) return;
+      const [tRes, aRes] = await Promise.all([fetch('/api/firewall/targets'), fetch('/api/firewall/apps')]);
+      if (tRes.ok) {
+        const tData = await tRes.json();
+        const targets = tData.targets || [];
+        document.getElementById('appBoundTarget').innerHTML = targets.map(t => `<option value="${esc(t.target_id)}">${esc(t.target_id)} (${esc(t.protocol)})</option>`).join('');
+        document.getElementById('targetsTableBody').innerHTML = targets.map(t => `
+          <tr>
+            <td class="mono">${esc(t.target_id)}</td>
+            <td><span class="tag-pill">${esc(t.protocol)}</span></td>
+            <td class="mono">${esc(t.target_url)}</td>
+            <td class="mono">${esc(t.upstream_auth_env || 'None')} (${esc(t.upstream_auth_header)})</td>
+            <td class="mono">${esc((t.allowed_models || []).join(', '))}</td>
+            <td><span class="verdict-badge verdict-${t.enabled ? 'ALLOW' : 'BLOCK'}">${t.enabled ? 'ENABLED' : 'DISABLED'}</span></td>
+          </tr>`).join('');
+      }
+      if (aRes.ok) {
+        const aData = await aRes.json();
+        const apps = aData.apps || [];
+        document.getElementById('appsTableBody').innerHTML = apps.map(a => {
+          const keysHtml = (a.keys || []).map(k => `
+            <div style="display:flex;align-items:center;gap:.35rem;margin-bottom:.25rem">
+              <span class="tag-pill">${esc(k.key_prefix)}...</span>
+              <span class="verdict-badge verdict-${k.enabled ? 'ALLOW' : 'BLOCK'}">${k.enabled ? 'ACTIVE' : 'REVOKED'}</span>
+              ${k.enabled ? `<button class="btn btn-ghost" style="padding:.12rem .4rem;font-size:.68rem" onclick="revokeKey('${esc(k.key_id)}')">Revoke</button>` : ''}
+            </div>`).join('') || '<span style="color:var(--text-faint)">No keys</span>';
+          return `<tr>
+            <td><strong>${esc(a.name)}</strong><div class="mono" style="color:var(--text-muted)">${esc(a.app_id)}</div></td>
+            <td class="mono">${esc(a.bound_target_id)}</td>
+            <td class="mono">${esc(a.rpm_limit)} / ${esc(a.tpm_limit)} / ${esc(a.max_concurrent_requests)}</td>
+            <td>${keysHtml}</td>
+            <td style="display:flex;gap:.35rem;flex-wrap:wrap">
+              <button class="btn btn-primary" style="padding:.28rem .55rem;font-size:.72rem" onclick="issueKey('${esc(a.app_id)}')">+ Key</button>
+              <button class="btn btn-ghost" style="padding:.28rem .55rem;font-size:.72rem" onclick="toggleApp('${esc(a.app_id)}', ${!a.enabled})">${a.enabled ? 'Disable' : 'Enable'}</button>
+            </td>
+          </tr>`;
+        }).join('');
+      }
+    }
+
+    async function createTarget() {
+      const payload = {
+        target_id: document.getElementById('tgtId').value.trim(),
+        protocol: document.getElementById('tgtProto').value,
+        target_url: document.getElementById('tgtUrl').value.trim(),
+        input_path: document.getElementById('tgtInputPath').value.trim(),
+        response_path: document.getElementById('tgtRespPath').value.trim(),
+        upstream_auth_env: document.getElementById('tgtAuthEnv').value.trim() || null,
+        upstream_auth_header: document.getElementById('tgtAuthHeader').value.trim() || 'Authorization',
+        upstream_auth_scheme: document.getElementById('tgtAuthScheme').value,
+        allowed_models: document.getElementById('tgtModels').value.split(',').map(s => s.trim()).filter(Boolean)
+      };
+      const res = await fetch('/api/firewall/targets', { method: 'POST', headers: _csrfHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) });
+      const d = await res.json();
+      if (!res.ok) { showGlobalError(d.error || 'Failed to create target'); return; }
+      loadConnectors();
+    }
+
+    async function createApp() {
+      const payload = {
+        app_id: document.getElementById('appId').value.trim(),
+        name: document.getElementById('appName').value.trim(),
+        bound_target_id: document.getElementById('appBoundTarget').value,
+        allowed_models: document.getElementById('appModels').value.split(',').map(s => s.trim()).filter(Boolean),
+        allowed_tools: document.getElementById('appTools').value.split(',').map(s => s.trim()).filter(Boolean),
+        rpm_limit: Number(document.getElementById('appRpm').value || 60),
+        max_concurrent_requests: Number(document.getElementById('appConc').value || 10)
+      };
+      const res = await fetch('/api/firewall/apps', { method: 'POST', headers: _csrfHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) });
+      const d = await res.json();
+      if (!res.ok) { showGlobalError(d.error || 'Failed to register app'); return; }
+      loadConnectors();
+    }
+
+    async function issueKey(appId) {
+      const res = await fetch(`/api/firewall/apps/${encodeURIComponent(appId)}/keys`, { method: 'POST', headers: _csrfHeaders({ 'Content-Type': 'application/json' }), body: '{}' });
+      const d = await res.json();
+      if (!res.ok) { showGlobalError(d.error || 'Failed to issue key'); return; }
+      document.getElementById('oneTimeKeyValue').textContent = d.plaintext_key;
+      document.getElementById('oneTimeKeyBanner').classList.remove('hidden');
+      loadConnectors();
+    }
+
+    async function revokeKey(keyId) {
+      const res = await fetch(`/api/firewall/keys/${encodeURIComponent(keyId)}/revoke`, { method: 'POST', headers: _csrfHeaders() });
+      if (!res.ok) showGlobalError('Failed to revoke key');
+      loadConnectors();
+    }
+
+    async function toggleApp(appId, enabled) {
+      await fetch(`/api/firewall/apps/${encodeURIComponent(appId)}/status`, {
+        method: 'PATCH',
+        headers: _csrfHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ enabled })
+      });
+      loadConnectors();
+    }
+
     /* ==================== INIT ==================== */
     initTheme();
     updateSessionPill();
     loadHealth();
     loadModels();
+    checkAdminSession();
     loadFirewallOverview();
     const savedTab = localStorage.getItem('activeTab');
-    if (savedTab && ['overview', 'demo', 'scanner'].includes(savedTab)) switchTab(savedTab);
+    if (savedTab && ['overview', 'demo', 'scanner', 'connectors'].includes(savedTab)) switchTab(savedTab);
   </script>
 </body>
 </html>

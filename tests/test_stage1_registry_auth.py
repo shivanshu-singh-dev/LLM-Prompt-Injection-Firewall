@@ -29,8 +29,10 @@ def auth_env(tmp_path: Path):
 
 
 def test_schema_migration_and_default_ollama_seeding(auth_env):
+    from firewall.registry import CURRENT_SCHEMA_VERSION
+
     registry, _, db_file = auth_env
-    assert registry.get_schema_version() == 1
+    assert registry.get_schema_version() == CURRENT_SCHEMA_VERSION
     default_target = registry.get_target("default_ollama")
     assert default_target is not None
     assert default_target.protocol == "openai_chat"
@@ -39,7 +41,7 @@ def test_schema_migration_and_default_ollama_seeding(auth_env):
 
     # Re-open from disk to confirm persistence & idempotency
     reopened = FirewallRegistry(db_path=str(db_file))
-    assert reopened.get_schema_version() == 1
+    assert reopened.get_schema_version() == CURRENT_SCHEMA_VERSION
     assert len(reopened.list_targets()) == 1
 
 

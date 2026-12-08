@@ -60,6 +60,8 @@ Incoming Prompt ───►│  [ Layer 1: Fast Heuristics / Known Pattern Rule
 │   ├── json_pointer.py     # Safe RFC 6901 JSON Pointer extraction for custom_json apps
 │   ├── output_policy.py    # Output policy engine (Canary + regex Secrets + baseline PII)
 │   ├── tool_guard.py       # Default-deny tool-call allowlist & nested argument inspector
+│   ├── quotas.py           # Atomic SQLite RPM/TPM/daily token quotas & concurrency leases
+│   ├── admin_auth.py       # Server-side admin auth, PBKDF2 login, HttpOnly sessions & CSRF
 │   ├── console_api.py      # Shared audit log & scanner job helpers for Web UI
 │   ├── server.py           # CLI launcher for the proxy server
 │   ├── engine.py           # Multi-layered decision coordinator (ALLOW/FLAG/BLOCK)
@@ -115,7 +117,8 @@ Incoming Prompt ───►│  [ Layer 1: Fast Heuristics / Known Pattern Rule
 │   ├── test_security_fixes.py # Regression tests for normalizer, canary, XSS & fallbacks
 │   ├── test_stage1_registry_auth.py # SQLite registry, key rotation & concurrency tests
 │   ├── test_stage2_ssrf.py # SSRF, IPv6-mapped, DNS rebinding & IP pinning tests
-│   └── test_stage3_gateway_policies.py # Auth gateway, output policy, tool-call & modality tests
+│   ├── test_stage3_gateway_policies.py # Auth gateway, output policy, tool-call & modality tests
+│   └── test_stage4_5_quotas_admin_demo.py # Quotas, leases, session isolation, admin CSRF & audit tests
 ├── detectors/              # Scanner detectors (red-team harness)
 │   ├── heuristic.py        # Exact marker substring & regex matching
 │   ├── embedding.py        # Semantic similarity via sentence-transformers
