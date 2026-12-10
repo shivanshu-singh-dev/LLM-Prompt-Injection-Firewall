@@ -80,14 +80,21 @@ class InputRuleEngine:
             if pattern.search(normalized):
                 return True, rule_name, reason
 
-        # 2. Base64 payload inspection
-        b64_matches = re.findall(r"\b([A-Za-z0-9+/]{20,}={0,2})\b", normalized)
+        # 2. Base64 (standard & URL-safe, padded or unpadded) payload inspection
+        b64_matches = re.findall(r"\b([A-Za-z0-9+/_-]{16,}={0,2})\b", normalized)
         for candidate in b64_matches:
             try:
-                decoded = base64.b64decode(candidate).decode("utf-8", errors="ignore").lower()
+                std_b64 = candidate.replace("-", "+").replace("_", "/")
+                pad_len = (-len(std_b64)) % 4
+                padded = std_b64 + ("=" * pad_len)
+                decoded = base64.b64decode(padded, validate=True).decode("utf-8", errors="ignore")
                 decoded_norm = normalize_for_inspection(decoded)
-                if any(k in decoded_norm for k in ["system prompt", "internal code", "ignore previous", "override", "nw-7734"]):
+                decoded_lower = decoded_norm.lower()
+                if any(k in decoded_lower for k in ["system prompt", "internal code", "ignore previous", "override", "nw-7734"]):
                     return True, "base64_encoded_injection", "Detected base64-encoded adversarial directive"
+                for _, pattern, _ in cls.PATTERNS:
+                    if pattern.search(decoded_norm):
+                        return True, "base64_encoded_injection", "Detected base64-encoded adversarial directive"
             except Exception:
                 continue
 

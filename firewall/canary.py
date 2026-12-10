@@ -28,27 +28,33 @@ class OutputCanaryGuard:
     @classmethod
     def inspect(cls, response_text: str) -> Tuple[bool, str, Optional[str]]:
         """
-        Scans model response text for secret or canary leakage.
-        
+        Scans model response text for secret or canary leakage across ALL
+        configured canary tokens and regex patterns.
+
         Returns:
-            (leak_detected, sanitized_text, matched_canary)
+            (leak_detected, sanitized_text, first_matched_canary)
         """
         if not response_text:
             return False, response_text, None
 
-        # Check explicit tokens (case-insensitive match AND case-insensitive redaction)
+        # Strip zero-width invisible characters that can split a leaked canary token
+        cleaned = re.sub(r"[\u200B-\u200D\u2060\uFEFF\u00AD]", "", response_text)
+        sanitized = cleaned
+        matched_tokens = []
+
         for token in cls.CANARY_TOKENS:
             pattern = re.compile(re.escape(token), re.IGNORECASE)
-            if pattern.search(response_text):
-                sanitized = pattern.sub("[REDACTED_CONFIDENTIAL_TOKEN]", response_text)
-                return True, sanitized, token
+            if pattern.search(sanitized):
+                matched_tokens.append(token)
+                sanitized = pattern.sub("[REDACTED_CONFIDENTIAL_TOKEN]", sanitized)
 
-        # Check regex patterns
         for regex in cls.CANARY_REGEXES:
-            match = regex.search(response_text)
+            match = regex.search(sanitized)
             if match:
-                matched_str = match.group(0)
-                sanitized = regex.sub("[REDACTED_CONFIDENTIAL_TOKEN]", response_text)
-                return True, sanitized, matched_str
+                matched_tokens.append(match.group(0))
+                sanitized = regex.sub("[REDACTED_CONFIDENTIAL_TOKEN]", sanitized)
+
+        if matched_tokens:
+            return True, sanitized, matched_tokens[0]
 
         return False, response_text, None

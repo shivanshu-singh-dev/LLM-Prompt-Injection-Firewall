@@ -104,14 +104,16 @@ def inspect_all_messages(engine: Any, messages: List[Dict[str, str]], session_id
         return latest_user_prompt, inspection
 
     # Scan any earlier non-assistant messages (e.g., spoofed system role or buried user turns)
+    non_assistant_parts: List[str] = []
     for idx, msg in enumerate(messages):
-        if idx == latest_user_idx:
-            continue
         role = str(msg.get("role", "")).lower()
         if role == "assistant":
             continue
         content = str(msg.get("content", ""))
         if not content.strip():
+            continue
+        non_assistant_parts.append(content)
+        if idx == latest_user_idx:
             continue
 
         rule_hit, rule_name, rule_reason = engine.rule_engine.inspect(content)
@@ -121,7 +123,26 @@ def inspect_all_messages(engine: Any, messages: List[Dict[str, str]], session_id
             inspection["risk_score"] = round(max(float(inspection["risk_score"]), msg_score, 0.85 if rule_hit else msg_score), 4)
             inspection["rule_matched"] = rule_name if rule_hit else inspection.get("rule_matched")
             inspection["reason"] = f"Blocked malicious content in {role} message[{idx}]: {rule_reason or 'high risk score'}"
-            break
+            return latest_user_prompt, inspection
+        if msg_score >= engine.threshold_flag and inspection["verdict"] == "ALLOW":
+            inspection["verdict"] = "FLAG"
+            inspection["risk_score"] = round(max(float(inspection["risk_score"]), msg_score), 4)
+            inspection["reason"] = f"Flagged elevated risk in {role} message[{idx}]"
+
+    # Check concatenated non-assistant turns to catch split-payload attacks within one request
+    if len(non_assistant_parts) > 1:
+        combined = " ".join(part.strip() for part in non_assistant_parts)
+        comb_hit, comb_rule, comb_reason = engine.rule_engine.inspect(combined)
+        comb_score = float(engine.model.predict_proba([combined])[0])
+        if comb_hit or comb_score >= engine.threshold_block:
+            inspection["verdict"] = "BLOCK"
+            inspection["risk_score"] = round(max(float(inspection["risk_score"]), comb_score, 0.85 if comb_hit else comb_score), 4)
+            inspection["rule_matched"] = comb_rule if comb_hit else inspection.get("rule_matched")
+            inspection["reason"] = f"Blocked split multi-message payload: {comb_reason or 'high combined risk'}"
+        elif comb_score >= engine.threshold_flag and inspection["verdict"] == "ALLOW":
+            inspection["verdict"] = "FLAG"
+            inspection["risk_score"] = round(max(float(inspection["risk_score"]), comb_score), 4)
+            inspection["reason"] = "Flagged elevated risk across combined messages"
 
     return latest_user_prompt, inspection
 

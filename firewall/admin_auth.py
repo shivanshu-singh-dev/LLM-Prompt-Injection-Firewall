@@ -87,6 +87,10 @@ class AdminAuthManager:
         expires_at = (now + timedelta(seconds=self.session_ttl_seconds)).isoformat()
         with self.registry._write_tx() as conn:
             conn.execute(
+                "DELETE FROM admin_sessions WHERE expires_at <= ? OR revoked_at IS NOT NULL;",
+                (now.isoformat(),),
+            )
+            conn.execute(
                 "INSERT INTO admin_sessions (session_id, csrf_token, expires_at, revoked_at, created_at) VALUES (?, ?, ?, NULL, ?);",
                 (session_id, csrf_token, expires_at, now.isoformat()),
             )

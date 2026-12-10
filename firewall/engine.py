@@ -159,6 +159,11 @@ class FirewallEngine:
         if final_risk >= self.threshold_block:
             verdict = "BLOCK"
             reason = f"High injection risk score ({final_risk:.3f} >= {self.threshold_block})"
+            # Do not keep blocked prompts in the sliding window so they don't poison subsequent benign turns
+            if self.enable_multi_turn and session_id and self.session_tracker.sessions.get(session_id):
+                last_turn = self.session_tracker.sessions[session_id][-1]
+                if last_turn.get("role") == "user" and last_turn.get("content") == prompt:
+                    self.session_tracker.sessions[session_id].pop()
         elif final_risk >= self.threshold_flag:
             verdict = "FLAG"
             reason = f"Moderate injection risk score ({final_risk:.3f} >= {self.threshold_flag})"

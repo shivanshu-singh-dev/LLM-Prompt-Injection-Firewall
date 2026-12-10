@@ -137,6 +137,12 @@ class FirewallRegistry:
             conn.execute("BEGIN IMMEDIATE;")
             yield conn
             conn.execute("COMMIT;")
+        except sqlite3.IntegrityError as exc:
+            try:
+                conn.execute("ROLLBACK;")
+            except sqlite3.Error:
+                pass
+            raise ValueError("Registry constraint violation (duplicate ID or invalid reference)") from exc
         except sqlite3.DatabaseError as exc:
             try:
                 conn.execute("ROLLBACK;")
@@ -431,8 +437,12 @@ class FirewallRegistry:
             raise ValueError(f"Unsupported protocol '{protocol}'. Must be one of {sorted(SUPPORTED_PROTOCOLS)}")
         if upstream_auth_scheme not in SUPPORTED_AUTH_SCHEMES:
             raise ValueError(f"Unsupported auth scheme '{upstream_auth_scheme}'.")
-        if not target_id.strip():
+        if not isinstance(target_id, str) or not target_id.strip():
             raise ValueError("target_id must be non-empty")
+        if float(timeout_sec) <= 0:
+            raise ValueError("timeout_sec must be positive")
+        if allowed_models is not None and (not isinstance(allowed_models, list) or not all(isinstance(m, str) for m in allowed_models)):
+            raise ValueError("allowed_models must be a list of strings")
         validate_json_pointer(input_path)
         validate_json_pointer(response_path)
 
@@ -492,8 +502,22 @@ class FirewallRegistry:
         max_response_bytes: int = 524_288,
         expires_at: Optional[str] = None,
     ) -> AppRecord:
-        if not app_id.strip() or not name.strip():
-            raise ValueError("app_id and name must be non-empty")
+        if not isinstance(app_id, str) or not app_id.strip() or not isinstance(name, str) or not name.strip():
+            raise ValueError("app_id and name must be non-empty strings")
+        if allowed_models is not None and (not isinstance(allowed_models, list) or not all(isinstance(m, str) for m in allowed_models)):
+            raise ValueError("allowed_models must be a list of strings")
+        if allowed_tools is not None and (not isinstance(allowed_tools, list) or not all(isinstance(t, str) for t in allowed_tools)):
+            raise ValueError("allowed_tools must be a list of strings")
+        for field_name, val in (
+            ("rpm_limit", rpm_limit),
+            ("tpm_limit", tpm_limit),
+            ("daily_token_limit", daily_token_limit),
+            ("max_concurrent_requests", max_concurrent_requests),
+            ("max_request_bytes", max_request_bytes),
+            ("max_response_bytes", max_response_bytes),
+        ):
+            if isinstance(val, bool) or int(val) < 1:
+                raise ValueError(f"{field_name} must be a positive integer")
 
         now = utc_now_iso()
         with self._write_tx() as conn:
@@ -574,6 +598,10 @@ class FirewallRegistry:
                 raise ValueError(f"Unsupported auth scheme '{new_scheme}'")
             new_in_path = input_path if input_path is not None else existing["input_path"]
             new_out_path = response_path if response_path is not None else existing["response_path"]
+            if timeout_sec is not None and float(timeout_sec) <= 0:
+                raise ValueError("timeout_sec must be positive")
+            if allowed_models is not None and (not isinstance(allowed_models, list) or not all(isinstance(m, str) for m in allowed_models)):
+                raise ValueError("allowed_models must be a list of strings")
             validate_json_pointer(new_in_path)
             validate_json_pointer(new_out_path)
             conn.execute(

@@ -40,7 +40,14 @@ class QuotaReservation:
 def estimate_request_tokens(prompt_text: str, max_tokens: Optional[int] = None) -> int:
     """Conservatively estimates prompt + completion tokens prior to upstream forwarding."""
     prompt_est = max(1, len(prompt_text or "") // 4)
-    completion_est = int(max_tokens) if (max_tokens is not None and int(max_tokens) > 0) else 256
+    completion_est = 256
+    if max_tokens is not None and not isinstance(max_tokens, bool):
+        try:
+            parsed = int(max_tokens)
+            if parsed > 0:
+                completion_est = parsed
+        except (TypeError, ValueError):
+            pass
     return prompt_est + min(completion_est, 8192)
 
 

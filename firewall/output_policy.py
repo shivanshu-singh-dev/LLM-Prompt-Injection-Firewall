@@ -111,21 +111,27 @@ class OutputPolicyEngine:
         return current, findings
 
     def inspect_payload(self, data: Any) -> OutputPolicyResult:
-        """Recursively inspects all strings in a nested response dict/list."""
+        """Recursively inspects all strings in a nested response dict/list (depth-bounded)."""
         findings: List[OutputFinding] = []
+        max_depth = 24
 
-        def _walk(node: Any, path: str) -> Any:
+        def _walk(node: Any, path: str, depth: int = 0) -> Any:
+            if depth > max_depth:
+                findings.append(
+                    OutputFinding(detector="structure", rule="excessive_nesting", path=path, action="block")
+                )
+                return "[BLOCKED_EXCESSIVE_NESTING]"
             if isinstance(node, str):
                 cleaned, node_findings = self.inspect_text(node, path=path)
                 findings.extend(node_findings)
                 return cleaned
             if isinstance(node, list):
-                return [_walk(item, f"{path}[{idx}]") for idx, item in enumerate(node)]
+                return [_walk(item, f"{path}[{idx}]", depth + 1) for idx, item in enumerate(node)]
             if isinstance(node, dict):
-                return {k: _walk(v, f"{path}.{k}") for k, v in node.items()}
+                return {k: _walk(v, f"{path}.{k}", depth + 1) for k, v in node.items()}
             return node
 
-        sanitized = _walk(deepcopy(data), "$")
+        sanitized = _walk(deepcopy(data), "$", 0)
 
         overall_action: PolicyAction = "allow"
         if any(f.action == "block" for f in findings):

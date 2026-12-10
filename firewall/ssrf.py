@@ -42,7 +42,7 @@ def _parse_host_port_set(env_value: Optional[str]) -> Set[Tuple[str, int]]:
             continue
         parsed = urlsplit(f"http://{item}")
         if parsed.hostname and parsed.port:
-            entries.add((parsed.hostname.lower(), int(parsed.port)))
+            entries.add((parsed.hostname.rstrip(".").lower(), int(parsed.port)))
     return entries
 
 
@@ -50,26 +50,44 @@ def get_default_ollama_host_port() -> Tuple[str, int]:
     """Extracts the allowed (host, port) for default_ollama from FIREWALL_UPSTREAM_URL."""
     upstream = os.environ.get("FIREWALL_UPSTREAM_URL", "http://localhost:11434/v1").strip()
     parsed = urlsplit(upstream)
-    host = (parsed.hostname or "localhost").lower()
+    host = (parsed.hostname or "localhost").rstrip(".").lower()
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
     return host, port
 
 
+_NAT64_WELL_KNOWN = ipaddress.IPv6Network("64:ff9b::/96")
+_NAT64_LOCAL_USE = ipaddress.IPv6Network("64:ff9b:1::/48")
+_IPV4_COMPAT_NET = ipaddress.IPv6Network("::/96")
+
+
 def validate_ip_address(ip_str: str, allow_internal: bool = False) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
     """
-    Validates an IPv4 or IPv6 address (unwrapping IPv4-mapped IPv6 addresses).
+    Validates an IPv4 or IPv6 address (unwrapping IPv4-mapped, 6to4, Teredo,
+    NAT64, and IPv4-compatible transition addresses).
     Cloud metadata / link-local, multicast, unspecified, and reserved ranges are
     ALWAYS blocked, even when allow_internal=True.
     """
-    # Strip IPv6 zone ID if present (e.g., fe80::1%eth0)
     cleaned_ip = ip_str.split("%", 1)[0].strip()
     try:
         ip_obj = ipaddress.ip_address(cleaned_ip)
     except ValueError as exc:
         raise SSRFViolationError(f"Invalid upstream IP address '{ip_str}'") from exc
 
-    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
-        ip_obj = ip_obj.ipv4_mapped
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.ipv4_mapped is not None:
+            return validate_ip_address(str(ip_obj.ipv4_mapped), allow_internal=allow_internal)
+        if ip_obj.sixtofour is not None:
+            validate_ip_address(str(ip_obj.sixtofour), allow_internal=False)
+        if ip_obj.teredo is not None:
+            server_ip, client_ip = ip_obj.teredo
+            validate_ip_address(str(server_ip), allow_internal=False)
+            validate_ip_address(str(client_ip), allow_internal=False)
+        if ip_obj in _NAT64_WELL_KNOWN or ip_obj in _NAT64_LOCAL_USE:
+            embedded_v4 = ipaddress.IPv4Address(int(ip_obj) & 0xFFFFFFFF)
+            validate_ip_address(str(embedded_v4), allow_internal=False)
+        if ip_obj in _IPV4_COMPAT_NET and ip_obj not in (ipaddress.IPv6Address("::"), ipaddress.IPv6Address("::1")):
+            embedded_v4 = ipaddress.IPv4Address(int(ip_obj) & 0xFFFFFFFF)
+            validate_ip_address(str(embedded_v4), allow_internal=False)
 
     # Always block link-local (169.254.0.0/16 metadata, fe80::/10), multicast, unspecified
     if ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified:
@@ -111,7 +129,7 @@ def validate_target_url(
     if parsed.fragment:
         raise SSRFViolationError("URL fragments are prohibited in target URLs")
 
-    hostname = (parsed.hostname or "").lower()
+    hostname = (parsed.hostname or "").rstrip(".").lower()
     if not hostname:
         raise SSRFViolationError("Target URL missing valid hostname")
 

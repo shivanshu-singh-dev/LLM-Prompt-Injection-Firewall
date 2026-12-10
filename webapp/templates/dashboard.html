@@ -75,6 +75,7 @@
     main{padding-top:1.75rem}
     .tab-panel{display:none;animation:fadeIn .2s ease-out}
     .tab-panel.active{display:block}
+    #tab-demo.active{display:flex;align-items:center;justify-content:center;min-height:calc(100vh - 135px)}
     @keyframes fadeIn{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:translateY(0)}}
     @keyframes spin{to{transform:rotate(360deg)}}
 
@@ -121,7 +122,7 @@
     .tag-pill{display:inline-block;padding:.15rem .45rem;border-radius:5px;background:var(--surface-2);border:1px solid var(--border);font-size:.71rem;font-family:'JetBrains Mono',monospace;color:var(--text-muted)}
 
     /* Live Chat Demo Layout */
-    .demo-layout{display:grid;grid-template-columns:1fr 310px;gap:1.25rem;align-items:start}
+    .demo-layout{display:grid;grid-template-columns:1fr 310px;gap:1.25rem;align-items:center;width:100%}
     @media(max-width:1020px){.demo-layout{grid-template-columns:1fr}}
 
     .chat-card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow-md);display:flex;flex-direction:column;height:73vh;min-height:540px;overflow:hidden}
@@ -1106,7 +1107,7 @@
             <td class="mono">${esc(t.upstream_auth_env || 'None')} (${esc(t.upstream_auth_header)})</td>
             <td class="mono">${esc((t.allowed_models || []).join(', '))}</td>
             <td><span class="verdict-badge verdict-${t.enabled ? 'ALLOW' : 'BLOCK'}">${t.enabled ? 'ENABLED' : 'DISABLED'}</span></td>
-            <td><button class="btn btn-ghost" style="padding:.22rem .5rem;font-size:.72rem" onclick="startEditTarget('${esc(t.target_id)}')">Edit</button></td>
+            <td><button class="btn btn-ghost" style="padding:.22rem .5rem;font-size:.72rem" data-action="edit-target" data-target-id="${esc(t.target_id)}">Edit</button></td>
           </tr>`).join('');
       }
       if (aRes.ok) {
@@ -1120,7 +1121,7 @@
               <span class="tag-pill">${esc(k.key_prefix)}...</span>
               <span class="verdict-badge verdict-${k.enabled ? 'ALLOW' : 'BLOCK'}">${k.enabled ? 'ACTIVE' : 'REVOKED'}</span>
               <span class="mono" style="font-size:.66rem;color:var(--text-faint)">used:${esc(lastUsed)} exp:${esc(exp)}</span>
-              ${k.enabled ? `<button class="btn btn-ghost" style="padding:.12rem .4rem;font-size:.68rem" onclick="rotateKey('${esc(a.app_id)}', '${esc(k.key_id)}')">Rotate</button><button class="btn btn-ghost" style="padding:.12rem .4rem;font-size:.68rem" onclick="revokeKey('${esc(k.key_id)}')">Revoke</button>` : ''}
+              ${k.enabled ? `<button class="btn btn-ghost" style="padding:.12rem .4rem;font-size:.68rem" data-action="rotate-key" data-app-id="${esc(a.app_id)}" data-key-id="${esc(k.key_id)}">Rotate</button><button class="btn btn-ghost" style="padding:.12rem .4rem;font-size:.68rem" data-action="revoke-key" data-key-id="${esc(k.key_id)}">Revoke</button>` : ''}
             </div>`;
           }).join('') || '<span style="color:var(--text-faint)">No keys</span>';
           return `<tr>
@@ -1129,13 +1130,24 @@
             <td class="mono">${esc(a.rpm_limit)} / ${esc(a.tpm_limit)} / ${esc(a.max_concurrent_requests)}</td>
             <td>${keysHtml}</td>
             <td style="display:flex;gap:.35rem;flex-wrap:wrap">
-              <button class="btn btn-primary" style="padding:.28rem .55rem;font-size:.72rem" onclick="issueKey('${esc(a.app_id)}')">+ Key</button>
-              <button class="btn btn-ghost" style="padding:.28rem .55rem;font-size:.72rem" onclick="toggleApp('${esc(a.app_id)}', ${!a.enabled})">${a.enabled ? 'Disable' : 'Enable'}</button>
+              <button class="btn btn-primary" style="padding:.28rem .55rem;font-size:.72rem" data-action="issue-key" data-app-id="${esc(a.app_id)}">+ Key</button>
+              <button class="btn btn-ghost" style="padding:.28rem .55rem;font-size:.72rem" data-action="toggle-app" data-app-id="${esc(a.app_id)}" data-enabled="${!a.enabled}">${a.enabled ? 'Disable' : 'Enable'}</button>
             </td>
           </tr>`;
         }).join('');
       }
     }
+
+    document.getElementById('connectorsWorkspace').addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-action]');
+      if (!btn) return;
+      const action = btn.dataset.action;
+      if (action === 'edit-target') startEditTarget(btn.dataset.targetId);
+      else if (action === 'rotate-key') rotateKey(btn.dataset.appId, btn.dataset.keyId);
+      else if (action === 'revoke-key') revokeKey(btn.dataset.keyId);
+      else if (action === 'issue-key') issueKey(btn.dataset.appId);
+      else if (action === 'toggle-app') toggleApp(btn.dataset.appId, btn.dataset.enabled === 'true');
+    });
 
     function startEditTarget(targetId) {
       const t = targetsCache.find(item => item.target_id === targetId);

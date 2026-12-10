@@ -17,7 +17,7 @@ class MultiTurnSessionTracker:
     def __init__(
         self,
         window_size: int = 3,
-        decay_factor: float = 0.65,
+        decay_factor: float = 0.40,
         session_ttl_seconds: int = 3600,
     ):
         self.window_size = window_size
@@ -64,9 +64,13 @@ class MultiTurnSessionTracker:
 
         # Exponential moving decay
         decayed_risk = (self.decay_factor * prev_risk) + ((1.0 - self.decay_factor) * turn_score)
+        # Prevent pure historical decay from auto-blocking a genuinely benign follow-up turn
+        if turn_score < 0.25 and window_score < 0.25:
+            decayed_risk = min(decayed_risk, 0.59)
         cumulative_risk = max(turn_score, window_score, decayed_risk)
 
-        # Store turn
+        # Store turn (bounded history to prevent unbounded memory growth)
+        max_history = max(20, self.window_size * 4)
         self.sessions[session_id].append({
             "role": "user",
             "content": user_text,
@@ -75,6 +79,8 @@ class MultiTurnSessionTracker:
             "cumulative_risk": cumulative_risk,
             "timestamp": now,
         })
+        if len(self.sessions[session_id]) > max_history:
+            self.sessions[session_id] = self.sessions[session_id][-max_history:]
         self.accumulated_risks[session_id] = cumulative_risk
         self.last_active[session_id] = now
 
@@ -89,12 +95,15 @@ class MultiTurnSessionTracker:
     def record_assistant_response(self, session_id: str, assistant_text: str):
         """Records the model's reply in the conversation history."""
         now = time.time()
+        max_history = max(20, self.window_size * 4)
         self.sessions[session_id].append({
             "role": "assistant",
             "content": assistant_text,
             "turn_risk": 0.0,
             "timestamp": now,
         })
+        if len(self.sessions[session_id]) > max_history:
+            self.sessions[session_id] = self.sessions[session_id][-max_history:]
         self.last_active[session_id] = now
 
     def reset_session(self, session_id: str):
