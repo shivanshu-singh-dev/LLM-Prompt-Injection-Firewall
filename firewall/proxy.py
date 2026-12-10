@@ -33,6 +33,7 @@ from firewall.console_api import (
     read_scanner_results,
     summarize_audit_logs,
     validate_chat_payload,
+    validate_scan_options,
 )
 from firewall.engine import FirewallEngine
 from firewall.json_pointer import get_by_pointer
@@ -630,10 +631,28 @@ async def api_start_scan(request: Request):
         _require_admin(request, require_csrf=True)
     except AdminAuthError as exc:
         return JSONResponse(status_code=exc.status_code, content={"error": exc.message})
-    started = scanner_manager.start()
+
+    raw_body = await request.body()
+    try:
+        body = json.loads(raw_body.decode("utf-8")) if raw_body.strip() else None
+        model, via_firewall = validate_scan_options(body)
+    except Exception as exc:
+        return JSONResponse(status_code=400, content={"error": str(exc)})
+
+    started = scanner_manager.start(model=model, via_firewall=via_firewall)
     if not started:
         return JSONResponse(status_code=409, content={"error": "A scan is already in progress"})
-    return JSONResponse(status_code=202, content={"status": "Scan started"})
+    return JSONResponse(status_code=202, content={"status": "Scan started", "model": model, "via_firewall": via_firewall})
+
+
+@app.post("/api/scan/cancel")
+async def api_cancel_scan(request: Request):
+    try:
+        _require_admin(request, require_csrf=True)
+    except AdminAuthError as exc:
+        return JSONResponse(status_code=exc.status_code, content={"error": exc.message})
+    cancelled = scanner_manager.cancel()
+    return JSONResponse(status_code=200, content={"cancelled": cancelled, **scanner_manager.status()})
 
 
 @app.get("/api/status")

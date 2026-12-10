@@ -23,6 +23,7 @@ from firewall.console_api import (
     read_scanner_results,
     summarize_audit_logs,
     validate_chat_payload,
+    validate_scan_options,
 )
 from firewall.engine import FirewallEngine
 from firewall.audit_log import FirewallAuditLogger
@@ -278,9 +279,20 @@ def get_results():
 
 @app.route("/api/scan", methods=["POST"])
 def start_scan():
-    if not scanner_manager.start():
+    body = request.get_json(silent=True)
+    try:
+        model, via_firewall = validate_scan_options(body)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    if not scanner_manager.start(model=model, via_firewall=via_firewall):
         return jsonify({"error": "A scan is already in progress"}), 409
-    return jsonify({"status": "Scan started"}), 202
+    return jsonify({"status": "Scan started", "model": model, "via_firewall": via_firewall}), 202
+
+
+@app.route("/api/scan/cancel", methods=["POST"])
+def cancel_scan():
+    cancelled = scanner_manager.cancel()
+    return jsonify({"cancelled": cancelled, **scanner_manager.status()})
 
 
 @app.route("/api/status")

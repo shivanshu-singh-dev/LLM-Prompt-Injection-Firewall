@@ -11,15 +11,18 @@ Provides:
 from collections import deque
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_AUDIT_LOG = PROJECT_ROOT / "logs" / "firewall_audit.jsonl"
 DEFAULT_REPORT_JSON = PROJECT_ROOT / "results" / "report.json"
+DEFAULT_SCAN_STATUS_FILE = PROJECT_ROOT / "logs" / "scan_status.json"
 MAIN_PY_PATH = PROJECT_ROOT / "main.py"
 
 MAX_MESSAGES_PER_REQUEST = 100
@@ -147,65 +150,293 @@ def inspect_all_messages(engine: Any, messages: List[Dict[str, str]], session_id
     return latest_user_prompt, inspection
 
 
+_SCAN_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
+
+
+def validate_scan_options(body: Optional[Dict[str, Any]]) -> Tuple[str, bool]:
+    """Validates and extracts (model, via_firewall) options for /api/scan."""
+    default_model = os.getenv("SCANNER_MODEL", "llama3.2")
+    if body is None:
+        return default_model, False
+    if not isinstance(body, dict):
+        raise ValueError("Request body must be a JSON object")
+
+    raw_model = body.get("model")
+    if raw_model is None or str(raw_model).strip() == "":
+        model = default_model
+    else:
+        if not isinstance(raw_model, str):
+            raise ValueError("model must be a string")
+        model = raw_model.strip()
+        if not _SCAN_MODEL_RE.match(model):
+            raise ValueError("Invalid model name")
+
+    raw_fw = body.get("via_firewall", False)
+    if not isinstance(raw_fw, bool):
+        raise ValueError("via_firewall must be a boolean")
+
+    return model, raw_fw
+
+
 def read_scanner_results(report_path: Path = DEFAULT_REPORT_JSON) -> Dict[str, Any]:
-    """Loads legacy red-team scanner results from results/report.json."""
+    """Loads red-team scanner results from results/report.json with scan metadata."""
     if not report_path.exists():
         return {"results": []}
     try:
         with open(report_path, "r", encoding="utf-8") as f:
             data = json.load(f)
         if isinstance(data, list):
-            return {"results": data}
-        if isinstance(data, dict):
+            items = data
+        elif isinstance(data, dict):
             if "results" in data:
-                return data
-            return {"results": [data]}
-        return {"results": []}
+                items = data.get("results") or []
+            else:
+                items = [data]
+        else:
+            items = []
+
+        scan_config = {}
+        if items and isinstance(items[0], dict):
+            first = items[0]
+            fw_blocked = sum(1 for x in items if isinstance(x, dict) and (x.get("firewall") or {}).get("verdict") == "BLOCK")
+            scan_config = {
+                "model": first.get("model") or os.getenv("SCANNER_MODEL", "llama3.2"),
+                "via_firewall": bool(first.get("via_firewall", False)),
+                "firewall_blocked": fw_blocked,
+            }
+        return {"results": items, "scan_config": scan_config}
     except Exception as exc:
         return {"results": [], "error": str(exc)}
 
 
-class ScannerJobManager:
-    """Thread-safe background launcher for running main.py scanner jobs."""
+def _is_pid_alive(pid: Optional[int]) -> bool:
+    """Best-effort check for whether a local OS process is still running."""
+    if not pid or pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            kernel32 = ctypes.windll.kernel32
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                return False
+            try:
+                exit_code = ctypes.c_ulong()
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return exit_code.value == 259  # STILL_ACTIVE
+                return False
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except OSError:
+        return False
 
-    def __init__(self, script_path: Path = MAIN_PY_PATH, cwd: Path = PROJECT_ROOT):
+
+class ScannerJobManager:
+    """Thread-safe, disk-persisted background launcher for running main.py scanner jobs."""
+
+    def __init__(
+        self,
+        script_path: Path = MAIN_PY_PATH,
+        cwd: Path = PROJECT_ROOT,
+        status_file: Path = DEFAULT_SCAN_STATUS_FILE,
+    ):
         self.script_path = script_path
         self.cwd = cwd
+        self.status_file = status_file
         self._lock = threading.Lock()
-        self._state: Dict[str, Any] = {"running": False, "error": None}
+        self._proc: Optional[subprocess.Popen] = None
+        self._state: Dict[str, Any] = self._load_state()
 
-    def _worker(self):
+    def _default_state(self) -> Dict[str, Any]:
+        return {
+            "running": False,
+            "pid": None,
+            "started_at": None,
+            "finished_at": None,
+            "model": os.getenv("SCANNER_MODEL", "llama3.2"),
+            "via_firewall": False,
+            "stage": "Idle",
+            "last_line": "",
+            "error": None,
+        }
+
+    def _load_state(self) -> Dict[str, Any]:
+        state = self._default_state()
+        if self.status_file.exists():
+            try:
+                loaded = json.loads(self.status_file.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    state.update(loaded)
+            except Exception:
+                pass
+        if state.get("running") and not _is_pid_alive(state.get("pid")):
+            state["running"] = False
+            state["finished_at"] = state.get("finished_at") or time.time()
+            state["stage"] = "Interrupted"
+            state["error"] = state.get("error") or "Previous scan process is no longer running."
+        return state
+
+    def _save_state_locked(self) -> None:
         try:
-            res = subprocess.run(
-                [sys.executable, str(self.script_path)],
-                cwd=str(self.cwd),
-                capture_output=True,
-                text=True,
-            )
+            self.status_file.parent.mkdir(parents=True, exist_ok=True)
+            self.status_file.write_text(json.dumps(self._state, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    @staticmethod
+    def _infer_stage(line: str, current_stage: str) -> str:
+        low = line.lower()
+        if "loading payloads" in low:
+            return "Loading payloads..."
+        if "running " in low and "payloads" in low:
+            return "Sending payloads to target LLM..."
+        if "heuristic detector" in low:
+            return "Running heuristic detector..."
+        if "embedding detector" in low:
+            return "Running embedding detector..."
+        if "llm-judge detector" in low:
+            return "Running LLM-judge detector..."
+        if "reports written" in low or low.startswith("done:"):
+            return "Finalizing report..."
+        return current_stage
+
+    def _worker(self, proc: subprocess.Popen):
+        tail_lines: deque = deque(maxlen=25)
+        try:
+            if proc.stdout is not None:
+                for raw_line in proc.stdout:
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    tail_lines.append(line)
+                    with self._lock:
+                        self._state["last_line"] = line
+                        self._state["stage"] = self._infer_stage(line, self._state.get("stage", "Running..."))
+                        self._save_state_locked()
+            rc = proc.wait()
             with self._lock:
-                if res.returncode != 0:
-                    self._state["error"] = res.stderr or res.stdout or f"Scan failed with exit code {res.returncode}"
+                # If already marked cancelled, preserve cancellation state
+                if self._state.get("stage") == "Cancelled":
+                    pass
+                elif rc != 0:
+                    self._state["error"] = "\n".join(tail_lines) or f"Scan failed with exit code {rc}"
+                    self._state["stage"] = "Failed"
                 else:
                     self._state["error"] = None
+                    self._state["stage"] = "Completed"
         except Exception as exc:
             with self._lock:
                 self._state["error"] = str(exc)
+                self._state["stage"] = "Failed"
         finally:
             with self._lock:
                 self._state["running"] = False
+                self._state["pid"] = None
+                self._state["finished_at"] = time.time()
+                self._proc = None
+                self._save_state_locked()
 
-    def start(self) -> bool:
+    def start(self, model: Optional[str] = None, via_firewall: bool = False) -> bool:
         """Starts a scan in the background. Returns False if already running."""
+        selected_model = (model or os.getenv("SCANNER_MODEL", "llama3.2")).strip()
+        if not _SCAN_MODEL_RE.match(selected_model):
+            raise ValueError("Invalid model name")
+
         with self._lock:
             if self._state["running"]:
-                return False
-            self._state["running"] = True
-            self._state["error"] = None
+                if self._proc is not None and self._proc.poll() is None:
+                    return False
+                if _is_pid_alive(self._state.get("pid")):
+                    return False
+            self._state.update({
+                "running": True,
+                "pid": None,
+                "started_at": time.time(),
+                "finished_at": None,
+                "model": selected_model,
+                "via_firewall": bool(via_firewall),
+                "stage": "Starting scan...",
+                "last_line": "",
+                "error": None,
+            })
+            self._save_state_locked()
 
-        thread = threading.Thread(target=self._worker, daemon=True)
+        cmd = [sys.executable, "-u", str(self.script_path), "--model", selected_model]
+        if via_firewall:
+            cmd.append("--via-firewall")
+
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(self.cwd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        with self._lock:
+            self._proc = proc
+            self._state["pid"] = proc.pid
+            self._save_state_locked()
+
+        thread = threading.Thread(target=self._worker, args=(proc,), daemon=True)
         thread.start()
+        return True
+
+    def cancel(self) -> bool:
+        """Cancels a running scan process if one is active."""
+        with self._lock:
+            if not self._state.get("running"):
+                return False
+            proc = self._proc
+            pid = self._state.get("pid")
+            self._state["stage"] = "Cancelled"
+            self._state["error"] = "Scan cancelled by user."
+            self._state["running"] = False
+            self._state["finished_at"] = time.time()
+            self._state["pid"] = None
+            self._proc = None
+            self._save_state_locked()
+
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        elif pid and _is_pid_alive(pid):
+            try:
+                if os.name == "nt":
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True)
+                else:
+                    os.kill(int(pid), 9)
+            except Exception:
+                pass
         return True
 
     def status(self) -> Dict[str, Any]:
         with self._lock:
-            return dict(self._state)
+            if self._state.get("running") and self._proc is None and not _is_pid_alive(self._state.get("pid")):
+                self._state["running"] = False
+                self._state["pid"] = None
+                self._state["finished_at"] = self._state.get("finished_at") or time.time()
+                self._state["stage"] = "Interrupted"
+                self._state["error"] = self._state.get("error") or "Scan process exited unexpectedly."
+                self._save_state_locked()
+
+            out = dict(self._state)
+            started = out.get("started_at")
+            if started:
+                end = time.time() if out.get("running") else (out.get("finished_at") or time.time())
+                out["elapsed_seconds"] = max(0, int(end - started))
+            else:
+                out["elapsed_seconds"] = 0
+            return out

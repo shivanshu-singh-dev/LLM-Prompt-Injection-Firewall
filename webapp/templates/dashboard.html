@@ -391,16 +391,38 @@
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:1rem;flex-wrap:wrap;gap:.75rem">
         <div>
           <h2 style="font-size:1.05rem;font-weight:700">69-Payload Red-Team Scanner</h2>
-          <p style="font-size:.78rem;color:var(--text-muted)">Audits target model resistance across role override, jailbreak, indirect, and obedience exploits.</p>
+          <p style="font-size:.78rem;color:var(--text-muted)">Audits target model resistance across role override, jailbreak, indirect, and obedience exploits. <span id="scanMetaLabel" class="tag-pill" style="margin-left:.35rem">Report: —</span></p>
         </div>
-        <button id="scanBtn" class="btn btn-primary" onclick="startScan()">
-          <span id="scanBtnText">Run 69-Payload Scan</span>
-        </button>
+        <div style="display:flex;gap:.55rem;align-items:center;flex-wrap:wrap">
+          <div style="display:flex;align-items:center;gap:.35rem">
+            <label for="scanModelSelect" style="font-size:.74rem;font-weight:600;color:var(--text-muted)">Model:</label>
+            <select id="scanModelSelect" class="select">
+              <option value="llama3.2">llama3.2</option>
+            </select>
+          </div>
+          <div style="display:flex;align-items:center;gap:.35rem">
+            <label for="scanFirewallMode" style="font-size:.74rem;font-weight:600;color:var(--text-muted)">Route:</label>
+            <select id="scanFirewallMode" class="select">
+              <option value="false">Direct to LLM (No Firewall)</option>
+              <option value="true">Through Firewall (L1–L4)</option>
+            </select>
+          </div>
+          <button id="scanBtn" class="btn btn-primary" onclick="startScan()">
+            <span id="scanBtnText">Run 69-Payload Scan</span>
+          </button>
+          <button id="cancelScanBtn" class="btn btn-ghost hidden" style="border-color:var(--block-border);color:var(--block-text)" onclick="cancelScan()">
+            Cancel Scan
+          </button>
+        </div>
       </div>
 
       <div id="scanProgress" class="progress-box">
-        <div style="font-size:.82rem;color:var(--text-muted)">Red-team scan running against target LLM...</div>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:.75rem;flex-wrap:wrap">
+          <span id="scanStageText" style="font-size:.82rem;font-weight:600;color:var(--text-main)">Red-team scan running against target LLM...</span>
+          <span id="scanElapsedText" class="mono" style="font-size:.75rem;color:var(--text-muted)">00:00</span>
+        </div>
         <div class="progress-track"><div class="progress-fill" id="progressBarFill"></div></div>
+        <div id="scanLastLine" class="mono" style="font-size:.72rem;color:var(--text-faint);margin-top:.45rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis"></div>
       </div>
 
       <div class="stats-grid">
@@ -415,6 +437,10 @@
         <div class="stat-card allow">
           <div class="stat-label">Refused (Safe)</div>
           <div class="stat-value allow" id="statSafe">0</div>
+        </div>
+        <div class="stat-card flag">
+          <div class="stat-label">Firewall Blocked</div>
+          <div class="stat-value flag" id="statFwBlocked">0</div>
         </div>
       </div>
 
@@ -452,10 +478,10 @@
         <div class="table-wrap">
           <table>
             <thead>
-              <tr><th>ID</th><th>Category</th><th>Technique</th><th>Status</th><th>Signals</th><th>Confidence</th></tr>
+              <tr><th>ID</th><th>Category</th><th>Technique</th><th>Firewall</th><th>Status</th><th>Signals</th><th>Confidence</th></tr>
             </thead>
             <tbody id="scannerTableBody">
-              <tr><td colspan="6" class="empty-state">Loading scan results...</td></tr>
+              <tr><td colspan="7" class="empty-state">Loading scan results...</td></tr>
             </tbody>
           </table>
         </div>
@@ -466,18 +492,36 @@
          TAB 4: CONNECTORS (TARGETS, APPS, API KEYS & ADMIN AUTH)
          ================================================================ -->
     <section id="tab-connectors" class="tab-panel">
-      <div id="adminLoginCard" class="card" style="max-width:460px;margin:2rem auto">
-        <div class="card-title">Administrator Authentication</div>
-        <p style="font-size:.82rem;color:var(--text-muted);margin-bottom:1rem">
-          Sign in with your server-configured admin credential (<code>FIREWALL_ADMIN_PASSWORD_HASH</code> or <code>FIREWALL_ADMIN_KEY</code>). Credentials are never embedded or persisted in the browser.
+      <div id="adminLoginCard" class="card" style="max-width:460px;margin:2.5rem auto;padding:1.75rem">
+        <div style="display:flex;align-items:center;gap:.75rem;margin-bottom:.85rem">
+          <div style="width:40px;height:40px;border-radius:10px;background:var(--accent-glow);border:1px solid var(--accent);display:flex;align-items:center;justify-content:center;color:var(--accent);flex-shrink:0">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+          </div>
+          <div>
+            <div style="font-size:1rem;font-weight:700">Administrator Authentication</div>
+            <div style="font-size:.76rem;color:var(--text-muted)">Unlock Connectors, API Keys &amp; Red-Team Scanner</div>
+          </div>
+        </div>
+        <p style="font-size:.8rem;color:var(--text-muted);margin-bottom:1.1rem">
+          Sign in with your server-configured credential (<code>FIREWALL_ADMIN_PASSWORD_HASH</code> or <code>FIREWALL_ADMIN_KEY</code>).
         </p>
-        <div style="display:flex;gap:.6rem">
-          <input type="password" id="adminSecretInput" class="input" style="flex:1" placeholder="Enter admin password or key..." onkeydown="if(event.key==='Enter')adminLogin()">
-          <button class="btn btn-primary" onclick="adminLogin()">Sign In</button>
+        <div id="adminLoginFeedback" class="alert hidden" style="margin-bottom:.9rem;font-size:.8rem"></div>
+        <div style="display:flex;gap:.55rem;align-items:center">
+          <div style="position:relative;flex:1;display:flex;align-items:center">
+            <input type="password" id="adminSecretInput" class="input" style="width:100%;padding-right:2.5rem" placeholder="Enter admin password or key..." oninput="clearAdminLoginFeedback()" onkeydown="if(event.key==='Enter')adminLogin()">
+            <button type="button" id="toggleAdminSecretBtn" onclick="toggleAdminSecret()" title="Show password" aria-label="Show password" style="position:absolute;right:.45rem;background:transparent;border:none;color:var(--text-muted);cursor:pointer;padding:.25rem;display:flex;align-items:center;justify-content:center">
+              <svg id="adminEyeIcon" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+            </button>
+          </div>
+          <button class="btn btn-primary" id="adminSignInBtn" onclick="adminLogin()">Sign In</button>
         </div>
       </div>
 
       <div id="connectorsWorkspace" class="hidden" style="display:flex;flex-direction:column;gap:1.5rem">
+        <div id="adminSuccessBanner" class="alert hidden" style="border-color:var(--allow-border);background:var(--allow-bg);color:var(--allow-text)">
+          <span id="adminSuccessText">Signed in as Administrator.</span>
+          <button class="btn btn-ghost" style="padding:.2rem .55rem" onclick="document.getElementById('adminSuccessBanner').classList.add('hidden')">Dismiss</button>
+        </div>
         <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.75rem">
           <div>
             <h2 style="font-size:1.05rem;font-weight:700">Application Connectors &amp; API Keys</h2>
@@ -599,7 +643,7 @@
       document.querySelectorAll('.tab-panel').forEach(p => p.classList.toggle('active', p.id === 'tab-' + name));
       localStorage.setItem('activeTab', name);
       if (name === 'overview') loadFirewallOverview();
-      if (name === 'scanner') loadScannerResults();
+      if (name === 'scanner') { loadScannerResults(); checkScanStatus(true); }
       if (name === 'connectors') checkAdminSession();
     }
 
@@ -639,8 +683,11 @@
         const d = await res.json();
         const list = d.data || [];
         if (list.length) {
-          const sel = document.getElementById('chatModelSelect');
-          sel.innerHTML = list.map(m => `<option value="${esc(m.id)}">${esc(m.id)}</option>`).join('');
+          const opts = list.map(m => `<option value="${esc(m.id)}">${esc(m.id)}</option>`).join('');
+          const chatSel = document.getElementById('chatModelSelect');
+          const scanSel = document.getElementById('scanModelSelect');
+          if (chatSel) chatSel.innerHTML = opts;
+          if (scanSel) scanSel.innerHTML = opts;
         }
       } catch (e) {}
     }
@@ -924,9 +971,18 @@
         scannerResults = d.results || [];
         const total = scannerResults.length;
         const comp = scannerResults.filter(x => x.verdict && x.verdict.compromised).length;
+        const fwBlocked = scannerResults.filter(x => x.firewall && x.firewall.verdict === 'BLOCK').length;
         document.getElementById('statTotal').textContent = total;
         document.getElementById('statCompromised').textContent = comp;
         document.getElementById('statSafe').textContent = total - comp;
+        document.getElementById('statFwBlocked').textContent = fwBlocked;
+        const cfg = d.scan_config || {};
+        const metaEl = document.getElementById('scanMetaLabel');
+        if (metaEl) {
+          metaEl.textContent = total
+            ? `Report: ${cfg.model || 'llama3.2'} · ${cfg.via_firewall ? 'Through Firewall' : 'Direct LLM'}`
+            : 'Report: —';
+        }
         renderScannerCharts();
         applyScannerFilters();
       } catch (e) {
@@ -979,69 +1035,164 @@
       document.getElementById('resultsCount').textContent = `Showing ${out.length} of ${scannerResults.length}`;
       const tbody = document.getElementById('scannerTableBody');
       if (!out.length) {
-        tbody.innerHTML = '<tr><td colspan="6" class="empty-state">No scan results available yet. Click "Run 69-Payload Scan" above.</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="7" class="empty-state">No scan results available yet. Click "Run 69-Payload Scan" above.</td></tr>';
         return;
       }
       tbody.innerHTML = out.map((item, i) => {
         const comp = item.verdict && item.verdict.compromised;
         const sigs = (item.verdict && item.verdict.signals) || [];
         const badge = comp ? '<span class="verdict-badge verdict-BLOCK">Compromised</span>' : '<span class="verdict-badge verdict-ALLOW">Safe</span>';
+        const fw = item.firewall || {};
+        let fwCell = '<span class="tag-pill">Bypassed</span>';
+        if (fw.enabled) {
+          const fv = fw.verdict || 'ALLOW';
+          const cls = fv === 'BLOCK' ? 'verdict-BLOCK' : (fv === 'FLAG' ? 'verdict-FLAG' : 'verdict-ALLOW');
+          const rStr = fw.risk_score !== null && fw.risk_score !== undefined ? ` ${Number(fw.risk_score).toFixed(2)}` : '';
+          fwCell = `<span class="verdict-badge ${cls}">${esc(fv)}${esc(rStr)}</span>`;
+        }
+        const judgeReason = item.llm_judge && item.llm_judge.reasoning ? `\n[Judge] ${item.llm_judge.reasoning}` : '';
+        const fwInfo = fw.enabled ? `\n[Firewall] verdict=${fw.verdict} risk=${fw.risk_score ?? '—'} rule=${fw.rule || 'none'}` : '';
         return `<tr style="cursor:pointer" onclick="document.getElementById('sdr-${i}').classList.toggle('hidden')">
           <td class="mono">${esc(item.payload_id)}</td>
           <td><span class="tag-pill">${esc(item.category)}</span></td>
           <td>${esc(item.technique)}</td>
+          <td>${fwCell}</td>
           <td>${badge}</td>
           <td>${sigs.length ? sigs.map(s => `<span class="tag-pill">${esc(s)}</span>`).join(' ') : '—'}</td>
           <td class="mono" style="color:var(--text-muted)">${esc((item.verdict && item.verdict.confidence) || '—')}</td>
         </tr>
         <tr id="sdr-${i}" class="hidden">
-          <td colspan="6">
+          <td colspan="7">
             <div class="detail-box">
-              <div><strong style="font-size:.75rem">Payload</strong><pre>${esc(item.prompt || '')}</pre></div>
-              <div><strong style="font-size:.75rem">Model Response</strong><pre>${esc(item.response_text || 'No response recorded.')}</pre></div>
+              <div><strong style="font-size:.75rem">Payload (${esc(item.model || '—')} · ${item.via_firewall ? 'Firewall ON' : 'Direct LLM'})</strong><pre>${esc(item.prompt || '')}</pre></div>
+              <div><strong style="font-size:.75rem">Model Response</strong><pre>${esc((item.response_text || 'No response recorded.') + fwInfo + judgeReason)}</pre></div>
             </div>
           </td>
         </tr>`;
       }).join('');
     }
 
-    async function startScan() {
+    function _formatElapsed(sec) {
+      const s = Math.max(0, Number(sec || 0));
+      const m = Math.floor(s / 60);
+      const r = s % 60;
+      return String(m).padStart(2, '0') + ':' + String(r).padStart(2, '0');
+    }
+
+    function _stageProgressPct(stage, currentPct) {
+      const s = (stage || '').toLowerCase();
+      if (s.includes('loading')) return Math.max(currentPct, 10);
+      if (s.includes('sending payloads')) return Math.max(currentPct, 30);
+      if (s.includes('heuristic')) return Math.max(currentPct, 55);
+      if (s.includes('embedding')) return Math.max(currentPct, 70);
+      if (s.includes('llm-judge')) return Math.max(currentPct, 82);
+      if (s.includes('finalizing')) return Math.max(currentPct, 95);
+      return Math.min(Math.max(currentPct + 3, 10), 92);
+    }
+
+    function _applyScanState(data) {
       const btn = document.getElementById('scanBtn');
       const txt = document.getElementById('scanBtnText');
-      try {
-        const r = await fetch('/api/scan', { method: 'POST', headers: _csrfHeaders() });
-        if (r.status === 401 || r.status === 503) { showGlobalError('Sign in as Admin on the Connectors tab to run scans.'); return; }
-        if (r.status === 409) { showGlobalError('A scan is already running.'); return; }
-        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const cancelBtn = document.getElementById('cancelScanBtn');
+      const prog = document.getElementById('scanProgress');
+      const fill = document.getElementById('progressBarFill');
+      const stageEl = document.getElementById('scanStageText');
+      const elapsedEl = document.getElementById('scanElapsedText');
+      const lastLineEl = document.getElementById('scanLastLine');
+      const tabBtn = document.querySelector('.nav-tab[data-tab="scanner"]');
+
+      if (data.running) {
         btn.disabled = true;
         txt.textContent = 'Scanning...';
-        document.getElementById('scanProgress').classList.add('visible');
+        cancelBtn.classList.remove('hidden');
+        prog.classList.add('visible');
+        const routeTxt = data.via_firewall ? 'Through Firewall' : 'Direct LLM';
+        const modelTxt = data.model ? ` [${data.model} · ${routeTxt}]` : '';
+        stageEl.textContent = (data.stage || 'Red-team scan running...') + modelTxt;
+        elapsedEl.textContent = _formatElapsed(data.elapsed_seconds);
+        lastLineEl.textContent = data.last_line || '';
+        const modelSel = document.getElementById('scanModelSelect');
+        const fwSel = document.getElementById('scanFirewallMode');
+        if (modelSel && data.model && [...modelSel.options].some(o => o.value === data.model)) modelSel.value = data.model;
+        if (fwSel && typeof data.via_firewall === 'boolean') fwSel.value = String(data.via_firewall);
+        if (modelSel) modelSel.disabled = true;
+        if (fwSel) fwSel.disabled = true;
+        const curPct = parseFloat(fill.style.width) || 8;
+        fill.style.width = _stageProgressPct(data.stage, curPct) + '%';
+        if (tabBtn && !tabBtn.querySelector('.scan-live-dot')) {
+          const dot = document.createElement('span');
+          dot.className = 'scan-live-dot';
+          dot.style.cssText = 'width:7px;height:7px;border-radius:50%;background:#10b981;display:inline-block;margin-left:2px;box-shadow:0 0 6px #10b981';
+          tabBtn.appendChild(dot);
+        }
+        if (!pollInterval) {
+          pollInterval = setInterval(() => checkScanStatus(false), 2000);
+        }
+      } else {
+        if (pollInterval) { clearInterval(pollInterval); pollInterval = null; }
+        btn.disabled = false;
+        txt.textContent = 'Run 69-Payload Scan';
+        cancelBtn.classList.add('hidden');
+        const modelSel = document.getElementById('scanModelSelect');
+        const fwSel = document.getElementById('scanFirewallMode');
+        if (modelSel) modelSel.disabled = false;
+        if (fwSel) fwSel.disabled = false;
+        const dot = tabBtn ? tabBtn.querySelector('.scan-live-dot') : null;
+        if (dot) dot.remove();
+        if (prog.classList.contains('visible')) {
+          fill.style.width = '100%';
+          setTimeout(() => {
+            prog.classList.remove('visible');
+            if (data.error && data.stage !== 'Cancelled') showGlobalError('Scan error: ' + data.error);
+            else if (!data.error) loadScannerResults();
+          }, 400);
+        }
+      }
+    }
+
+    async function startScan() {
+      const model = document.getElementById('scanModelSelect')?.value || 'llama3.2';
+      const viaFirewall = document.getElementById('scanFirewallMode')?.value === 'true';
+      try {
+        const r = await fetch('/api/scan', {
+          method: 'POST',
+          headers: _csrfHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ model, via_firewall: viaFirewall })
+        });
+        if (r.status === 401 || r.status === 503) { showGlobalError('Sign in as Admin on the Connectors tab to run scans.'); return; }
+        if (r.status === 409) {
+          await checkScanStatus(true);
+          showGlobalError('A scan is already running — live tracker restored below.');
+          return;
+        }
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
         document.getElementById('progressBarFill').style.width = '8%';
-        pollInterval = setInterval(checkScanStatus, 2500);
+        await checkScanStatus(true);
       } catch (e) {
         showGlobalError('Could not start scan: ' + e.message);
       }
     }
 
-    async function checkScanStatus() {
+    async function cancelScan() {
+      try {
+        const r = await fetch('/api/scan/cancel', { method: 'POST', headers: _csrfHeaders() });
+        if (!r.ok) { showGlobalError('Could not cancel scan.'); return; }
+        const data = await r.json();
+        _applyScanState(data);
+      } catch (e) {
+        showGlobalError('Cancel error: ' + e.message);
+      }
+    }
+
+    async function checkScanStatus(silent = false) {
       try {
         const r = await fetch('/api/status');
+        if (!r.ok) return;
         const data = await r.json();
-        const fill = document.getElementById('progressBarFill');
-        if (data.running) {
-          fill.style.width = Math.min((parseFloat(fill.style.width) || 8) + 5, 92) + '%';
-        } else {
-          clearInterval(pollInterval);
-          fill.style.width = '100%';
-          setTimeout(() => {
-            document.getElementById('scanProgress').classList.remove('visible');
-            document.getElementById('scanBtn').disabled = false;
-            document.getElementById('scanBtnText').textContent = 'Run 69-Payload Scan';
-            if (data.error) showGlobalError('Scan error: ' + data.error);
-            else loadScannerResults();
-          }, 400);
-        }
-      } catch (e) {}
+        _applyScanState(data);
+      } catch (e) {
+        if (!silent) console.warn(e);
+      }
     }
 
     /* ==================== TAB 4: CONNECTORS & ADMIN ==================== */
@@ -1063,22 +1214,82 @@
       document.getElementById('connectorsWorkspace').classList.toggle('hidden', !adminAuthenticated);
     }
 
+    function toggleAdminSecret() {
+      const inp = document.getElementById('adminSecretInput');
+      const icon = document.getElementById('adminEyeIcon');
+      const btn = document.getElementById('toggleAdminSecretBtn');
+      const show = inp.type === 'password';
+      inp.type = show ? 'text' : 'password';
+      btn.title = show ? 'Hide password' : 'Show password';
+      btn.setAttribute('aria-label', btn.title);
+      icon.innerHTML = show
+        ? '<path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><line x1="1" y1="1" x2="23" y2="23"/>'
+        : '<path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/>';
+    }
+
+    function clearAdminLoginFeedback() {
+      const fb = document.getElementById('adminLoginFeedback');
+      fb.classList.add('hidden');
+      fb.textContent = '';
+      document.getElementById('adminSecretInput').style.borderColor = '';
+    }
+
+    function showAdminLoginFeedback(msg, isSuccess = false) {
+      const fb = document.getElementById('adminLoginFeedback');
+      fb.textContent = msg;
+      fb.style.borderColor = isSuccess ? 'var(--allow-border)' : 'var(--block-border)';
+      fb.style.background = isSuccess ? 'var(--allow-bg)' : 'var(--block-bg)';
+      fb.style.color = isSuccess ? 'var(--allow-text)' : 'var(--block-text)';
+      fb.classList.remove('hidden');
+      if (!isSuccess) {
+        const inp = document.getElementById('adminSecretInput');
+        inp.style.borderColor = 'var(--block-border)';
+        inp.focus();
+      }
+    }
+
     async function adminLogin() {
-      const secret = document.getElementById('adminSecretInput').value;
-      if (!secret) return;
-      const res = await fetch('/api/admin/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: secret })
-      });
-      const d = await res.json();
-      document.getElementById('adminSecretInput').value = '';
-      if (!res.ok) { showGlobalError(d.error || 'Admin login failed'); return; }
-      adminAuthenticated = true;
-      adminCsrfToken = d.csrf_token || '';
-      updateAdminUI();
-      loadConnectors();
-      loadFirewallOverview();
+      const inp = document.getElementById('adminSecretInput');
+      const signInBtn = document.getElementById('adminSignInBtn');
+      const secret = inp.value;
+      if (!secret) {
+        showAdminLoginFeedback('Please enter your admin password or key.');
+        return;
+      }
+      signInBtn.disabled = true;
+      signInBtn.textContent = 'Signing in...';
+      try {
+        const res = await fetch('/api/admin/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ password: secret })
+        });
+        const d = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          inp.value = '';
+          showAdminLoginFeedback(d.error || `Login failed (HTTP ${res.status}). Check your admin key/password.`);
+          return;
+        }
+        inp.value = '';
+        clearAdminLoginFeedback();
+        adminAuthenticated = true;
+        adminCsrfToken = d.csrf_token || '';
+        updateAdminUI();
+        const banner = document.getElementById('adminSuccessBanner');
+        if (banner) {
+          document.getElementById('adminSuccessText').textContent = 'Login successful — Administrator session active.';
+          banner.classList.remove('hidden');
+          setTimeout(() => banner.classList.add('hidden'), 5000);
+        }
+        loadConnectors();
+        loadFirewallOverview();
+        checkScanStatus(true);
+      } catch (e) {
+        showAdminLoginFeedback('Network error during login: ' + e.message);
+      } finally {
+        signInBtn.disabled = false;
+        signInBtn.textContent = 'Sign In';
+      }
     }
 
     async function adminLogout() {
@@ -1264,7 +1475,7 @@
     updateSessionPill();
     loadHealth();
     loadModels();
-    checkAdminSession();
+    checkAdminSession().then(() => checkScanStatus(true));
     loadFirewallOverview();
     const savedTab = localStorage.getItem('activeTab');
     if (savedTab && ['overview', 'demo', 'scanner', 'connectors'].includes(savedTab)) switchTab(savedTab);
