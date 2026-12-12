@@ -62,7 +62,11 @@ def main():
         for r in results:
             r["llm_judge"] = {"flagged": False, "reasoning": "skipped", "raw": None}
 
+    payload_file_name = Path(args.payloads).name
     for r in results:
+        r["payload_file"] = payload_file_name
+        r["judge_model"] = "skipped" if args.skip_judge else judge_model
+        r["skip_judge"] = bool(args.skip_judge)
         r["verdict"] = combine_verdict(r["heuristic"], r["embedding"], r["llm_judge"])
 
     Path(args.output).mkdir(exist_ok=True)

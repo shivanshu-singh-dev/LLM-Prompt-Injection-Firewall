@@ -86,38 +86,81 @@ def test_scanner_model_and_firewall_options(monkeypatch):
 
     captured = {}
 
-    def fake_start(model=None, via_firewall=False):
+    def fake_start(model=None, via_firewall=False, judge_model=None, skip_judge=False, payload_file=None):
         captured["model"] = model
         captured["via_firewall"] = via_firewall
+        captured["judge_model"] = judge_model
+        captured["skip_judge"] = skip_judge
+        captured["payload_file"] = payload_file
         return True
 
     monkeypatch.setattr(proxy_mod.scanner_manager, "start", fake_start)
     monkeypatch.setattr(flask_mod.scanner_manager, "start", fake_start)
     monkeypatch.setenv("FIREWALL_ADMIN_KEY", "test-admin-secret-xyz")
 
-    # Flask /api/scan accepts model + via_firewall and rejects invalid inputs
+    # Flask /api/payloads lists YAML files in payloads/
     f_client = flask_app.test_client()
+    p_list = f_client.get("/api/payloads")
+    assert p_list.status_code == 200
+    assert any(item["name"] == "payloads.yaml" for item in p_list.get_json()["payloads"])
+
+    # Flask /api/scan accepts model, judge_model, skip_judge, via_firewall, payload_file and rejects invalid/traversal inputs
     bad_model = f_client.post("/api/scan", json={"model": "--bad-flag", "via_firewall": True})
     assert bad_model.status_code == 400
+    bad_judge = f_client.post("/api/scan", json={"model": "qwen2.5:3b", "judge_model": "--evil"})
+    assert bad_judge.status_code == 400
     bad_fw = f_client.post("/api/scan", json={"model": "qwen2.5:3b", "via_firewall": "yes"})
     assert bad_fw.status_code == 400
+    bad_path = f_client.post("/api/scan", json={"payload_file": "../secrets.yaml"})
+    assert bad_path.status_code == 400
+    missing_payload = f_client.post("/api/scan", json={"payload_file": "does_not_exist.yaml"})
+    assert missing_payload.status_code == 400
 
-    ok_flask = f_client.post("/api/scan", json={"model": "qwen2.5:3b", "via_firewall": True})
+    ok_flask = f_client.post(
+        "/api/scan",
+        json={
+            "payload_file": "payloads.yaml",
+            "model": "qwen2.5:3b",
+            "judge_model": "mistral:latest",
+            "skip_judge": False,
+            "via_firewall": True,
+        },
+    )
     assert ok_flask.status_code == 202
-    assert captured == {"model": "qwen2.5:3b", "via_firewall": True}
+    assert captured == {
+        "model": "qwen2.5:3b",
+        "via_firewall": True,
+        "judge_model": "mistral:latest",
+        "skip_judge": False,
+        "payload_file": "payloads.yaml",
+    }
 
-    # FastAPI /api/scan passes model + via_firewall when admin-authenticated
+    # FastAPI /api/payloads & /api/scan require admin auth and pass validated options
     captured.clear()
     a_client = TestClient(fastapi_app)
+    assert a_client.get("/api/payloads").status_code == 401
     login = a_client.post("/api/admin/login", json={"password": "test-admin-secret-xyz"})
     csrf = login.json()["csrf_token"]
+    assert a_client.get("/api/payloads").status_code == 200
     ok_fast = a_client.post(
         "/api/scan",
-        json={"model": "mistral:latest", "via_firewall": False},
+        json={
+            "payload_file": "payloads.yaml",
+            "model": "mistral:latest",
+            "judge_model": "llama3.2",
+            "skip_judge": True,
+            "via_firewall": False,
+        },
         headers={"X-CSRF-Token": csrf},
     )
     assert ok_fast.status_code == 202
-    assert captured == {"model": "mistral:latest", "via_firewall": False}
+    assert captured == {
+        "model": "mistral:latest",
+        "via_firewall": False,
+        "judge_model": "llama3.2",
+        "skip_judge": True,
+        "payload_file": "payloads.yaml",
+    }
 
     # runner.run_scan(..., via_firewall=True) blocks obvious injection without calling upstream
     def fail_if_called(*args, **kwargs):

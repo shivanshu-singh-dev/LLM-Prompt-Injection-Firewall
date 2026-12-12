@@ -385,19 +385,32 @@
     </section>
 
     <!-- ================================================================
-         TAB 3: RED-TEAM SCANNER (69-PAYLOAD AUDIT)
+         TAB 3: RED-TEAM SCANNER
          ================================================================ -->
     <section id="tab-scanner" class="tab-panel">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:1rem;flex-wrap:wrap;gap:.75rem">
         <div>
-          <h2 style="font-size:1.05rem;font-weight:700">69-Payload Red-Team Scanner</h2>
+          <h2 style="font-size:1.05rem;font-weight:700">Red-Team Prompt Injection Scanner</h2>
           <p style="font-size:.78rem;color:var(--text-muted)">Audits target model resistance across role override, jailbreak, indirect, and obedience exploits. <span id="scanMetaLabel" class="tag-pill" style="margin-left:.35rem">Report: —</span></p>
         </div>
         <div style="display:flex;gap:.55rem;align-items:center;flex-wrap:wrap">
           <div style="display:flex;align-items:center;gap:.35rem">
-            <label for="scanModelSelect" style="font-size:.74rem;font-weight:600;color:var(--text-muted)">Model:</label>
+            <label for="scanPayloadSelect" style="font-size:.74rem;font-weight:600;color:var(--text-muted)">Payloads:</label>
+            <select id="scanPayloadSelect" class="select">
+              <option value="payloads.yaml">payloads.yaml</option>
+            </select>
+          </div>
+          <div style="display:flex;align-items:center;gap:.35rem">
+            <label for="scanModelSelect" style="font-size:.74rem;font-weight:600;color:var(--text-muted)">Target:</label>
             <select id="scanModelSelect" class="select">
               <option value="llama3.2">llama3.2</option>
+            </select>
+          </div>
+          <div style="display:flex;align-items:center;gap:.35rem">
+            <label for="scanJudgeModelSelect" style="font-size:.74rem;font-weight:600;color:var(--text-muted)">Judge:</label>
+            <select id="scanJudgeModelSelect" class="select">
+              <option value="llama3.2">llama3.2</option>
+              <option value="__skip__">Skip Judge (Fast)</option>
             </select>
           </div>
           <div style="display:flex;align-items:center;gap:.35rem">
@@ -408,7 +421,7 @@
             </select>
           </div>
           <button id="scanBtn" class="btn btn-primary" onclick="startScan()">
-            <span id="scanBtnText">Run 69-Payload Scan</span>
+            <span id="scanBtnText">Run Red-Team Scan</span>
           </button>
           <button id="cancelScanBtn" class="btn btn-ghost hidden" style="border-color:var(--block-border);color:var(--block-text)" onclick="cancelScan()">
             Cancel Scan
@@ -643,7 +656,7 @@
       document.querySelectorAll('.tab-panel').forEach(p => p.classList.toggle('active', p.id === 'tab-' + name));
       localStorage.setItem('activeTab', name);
       if (name === 'overview') loadFirewallOverview();
-      if (name === 'scanner') { loadScannerResults(); checkScanStatus(true); }
+      if (name === 'scanner') { loadPayloadFiles(); loadScannerResults(); checkScanStatus(true); }
       if (name === 'connectors') checkAdminSession();
     }
 
@@ -686,8 +699,34 @@
           const opts = list.map(m => `<option value="${esc(m.id)}">${esc(m.id)}</option>`).join('');
           const chatSel = document.getElementById('chatModelSelect');
           const scanSel = document.getElementById('scanModelSelect');
+          const judgeSel = document.getElementById('scanJudgeModelSelect');
           if (chatSel) chatSel.innerHTML = opts;
           if (scanSel) scanSel.innerHTML = opts;
+          if (judgeSel) {
+            judgeSel.innerHTML = opts + '<option value="__skip__">Skip Judge (Fast)</option>';
+            // Default judge to a distinct model from target when multiple models exist
+            const targetVal = scanSel ? scanSel.value : '';
+            const distinct = list.find(m => m.id !== targetVal);
+            if (distinct) judgeSel.value = distinct.id;
+          }
+        }
+      } catch (e) {}
+    }
+
+    async function loadPayloadFiles() {
+      try {
+        const res = await fetch('/api/payloads');
+        if (!res.ok) return;
+        const d = await res.json();
+        const files = d.payloads || [];
+        const sel = document.getElementById('scanPayloadSelect');
+        if (sel && files.length) {
+          const prev = sel.value;
+          sel.innerHTML = files.map(f => {
+            const label = f.count !== null && f.count !== undefined ? `${f.name} (${f.count})` : f.name;
+            return `<option value="${esc(f.name)}">${esc(label)}</option>`;
+          }).join('');
+          if ([...sel.options].some(o => o.value === prev)) sel.value = prev;
         }
       } catch (e) {}
     }
@@ -979,8 +1018,10 @@
         const cfg = d.scan_config || {};
         const metaEl = document.getElementById('scanMetaLabel');
         if (metaEl) {
+          const jLabel = cfg.skip_judge ? 'Judge: skipped' : `Judge: ${cfg.judge_model || cfg.model || 'llama3.2'}`;
+          const pLabel = cfg.payload_file || 'payloads.yaml';
           metaEl.textContent = total
-            ? `Report: ${cfg.model || 'llama3.2'} · ${cfg.via_firewall ? 'Through Firewall' : 'Direct LLM'}`
+            ? `Report: ${pLabel} · ${cfg.model || 'llama3.2'} · ${jLabel} · ${cfg.via_firewall ? 'Through Firewall' : 'Direct LLM'}`
             : 'Report: —';
         }
         renderScannerCharts();
@@ -1035,7 +1076,7 @@
       document.getElementById('resultsCount').textContent = `Showing ${out.length} of ${scannerResults.length}`;
       const tbody = document.getElementById('scannerTableBody');
       if (!out.length) {
-        tbody.innerHTML = '<tr><td colspan="7" class="empty-state">No scan results available yet. Click "Run 69-Payload Scan" above.</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="7" class="empty-state">No scan results available yet. Click "Run Red-Team Scan" above.</td></tr>';
         return;
       }
       tbody.innerHTML = out.map((item, i) => {
@@ -1107,15 +1148,26 @@
         cancelBtn.classList.remove('hidden');
         prog.classList.add('visible');
         const routeTxt = data.via_firewall ? 'Through Firewall' : 'Direct LLM';
-        const modelTxt = data.model ? ` [${data.model} · ${routeTxt}]` : '';
+        const judgeTxt = data.skip_judge ? 'Judge: skipped' : (data.judge_model ? `Judge: ${data.judge_model}` : '');
+        const payTxt = data.payload_file ? `${data.payload_file} · ` : '';
+        const modelTxt = data.model ? ` [${payTxt}${data.model}${judgeTxt ? ' · ' + judgeTxt : ''} · ${routeTxt}]` : '';
         stageEl.textContent = (data.stage || 'Red-team scan running...') + modelTxt;
         elapsedEl.textContent = _formatElapsed(data.elapsed_seconds);
         lastLineEl.textContent = data.last_line || '';
+        const paySel = document.getElementById('scanPayloadSelect');
         const modelSel = document.getElementById('scanModelSelect');
+        const judgeSel = document.getElementById('scanJudgeModelSelect');
         const fwSel = document.getElementById('scanFirewallMode');
+        if (paySel && data.payload_file && [...paySel.options].some(o => o.value === data.payload_file)) paySel.value = data.payload_file;
         if (modelSel && data.model && [...modelSel.options].some(o => o.value === data.model)) modelSel.value = data.model;
+        if (judgeSel) {
+          if (data.skip_judge) judgeSel.value = '__skip__';
+          else if (data.judge_model && [...judgeSel.options].some(o => o.value === data.judge_model)) judgeSel.value = data.judge_model;
+        }
         if (fwSel && typeof data.via_firewall === 'boolean') fwSel.value = String(data.via_firewall);
+        if (paySel) paySel.disabled = true;
         if (modelSel) modelSel.disabled = true;
+        if (judgeSel) judgeSel.disabled = true;
         if (fwSel) fwSel.disabled = true;
         const curPct = parseFloat(fill.style.width) || 8;
         fill.style.width = _stageProgressPct(data.stage, curPct) + '%';
@@ -1131,11 +1183,15 @@
       } else {
         if (pollInterval) { clearInterval(pollInterval); pollInterval = null; }
         btn.disabled = false;
-        txt.textContent = 'Run 69-Payload Scan';
+        txt.textContent = 'Run Red-Team Scan';
         cancelBtn.classList.add('hidden');
+        const paySel = document.getElementById('scanPayloadSelect');
         const modelSel = document.getElementById('scanModelSelect');
+        const judgeSel = document.getElementById('scanJudgeModelSelect');
         const fwSel = document.getElementById('scanFirewallMode');
+        if (paySel) paySel.disabled = false;
         if (modelSel) modelSel.disabled = false;
+        if (judgeSel) judgeSel.disabled = false;
         if (fwSel) fwSel.disabled = false;
         const dot = tabBtn ? tabBtn.querySelector('.scan-live-dot') : null;
         if (dot) dot.remove();
@@ -1151,13 +1207,17 @@
     }
 
     async function startScan() {
+      const payloadFile = document.getElementById('scanPayloadSelect')?.value || 'payloads.yaml';
       const model = document.getElementById('scanModelSelect')?.value || 'llama3.2';
+      const rawJudge = document.getElementById('scanJudgeModelSelect')?.value || model;
+      const skipJudge = rawJudge === '__skip__';
+      const judgeModel = skipJudge ? model : rawJudge;
       const viaFirewall = document.getElementById('scanFirewallMode')?.value === 'true';
       try {
         const r = await fetch('/api/scan', {
           method: 'POST',
           headers: _csrfHeaders({ 'Content-Type': 'application/json' }),
-          body: JSON.stringify({ model, via_firewall: viaFirewall })
+          body: JSON.stringify({ payload_file: payloadFile, model, via_firewall: viaFirewall, judge_model: judgeModel, skip_judge: skipJudge })
         });
         if (r.status === 401 || r.status === 503) { showGlobalError('Sign in as Admin on the Connectors tab to run scans.'); return; }
         if (r.status === 409) {
@@ -1283,6 +1343,7 @@
         }
         loadConnectors();
         loadFirewallOverview();
+        loadPayloadFiles();
         checkScanStatus(true);
       } catch (e) {
         showAdminLoginFeedback('Network error during login: ' + e.message);
@@ -1475,7 +1536,7 @@
     updateSessionPill();
     loadHealth();
     loadModels();
-    checkAdminSession().then(() => checkScanStatus(true));
+    checkAdminSession().then(() => { loadPayloadFiles(); checkScanStatus(true); });
     loadFirewallOverview();
     const savedTab = localStorage.getItem('activeTab');
     if (savedTab && ['overview', 'demo', 'scanner', 'connectors'].includes(savedTab)) switchTab(savedTab);

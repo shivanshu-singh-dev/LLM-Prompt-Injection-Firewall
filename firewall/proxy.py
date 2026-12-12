@@ -29,6 +29,7 @@ from firewall.console_api import (
     PROJECT_ROOT,
     ScannerJobManager,
     inspect_all_messages,
+    list_payload_files,
     read_audit_logs,
     read_scanner_results,
     summarize_audit_logs,
@@ -625,6 +626,15 @@ async def api_scanner_results(request: Request):
     return read_scanner_results()
 
 
+@app.get("/api/payloads")
+async def api_list_payloads(request: Request):
+    try:
+        _require_admin(request, require_csrf=False)
+    except AdminAuthError as exc:
+        return JSONResponse(status_code=exc.status_code, content={"error": exc.message})
+    return {"payloads": list_payload_files()}
+
+
 @app.post("/api/scan")
 async def api_start_scan(request: Request):
     try:
@@ -635,14 +645,24 @@ async def api_start_scan(request: Request):
     raw_body = await request.body()
     try:
         body = json.loads(raw_body.decode("utf-8")) if raw_body.strip() else None
-        model, via_firewall = validate_scan_options(body)
+        opts = validate_scan_options(body)
     except Exception as exc:
         return JSONResponse(status_code=400, content={"error": str(exc)})
 
-    started = scanner_manager.start(model=model, via_firewall=via_firewall)
+    started = scanner_manager.start(**opts)
     if not started:
         return JSONResponse(status_code=409, content={"error": "A scan is already in progress"})
-    return JSONResponse(status_code=202, content={"status": "Scan started", "model": model, "via_firewall": via_firewall})
+    return JSONResponse(
+        status_code=202,
+        content={
+            "status": "Scan started",
+            "model": opts["model"],
+            "via_firewall": opts["via_firewall"],
+            "judge_model": "skipped" if opts["skip_judge"] else opts["judge_model"],
+            "skip_judge": opts["skip_judge"],
+            "payload_file": opts["payload_file"],
+        },
+    )
 
 
 @app.post("/api/scan/cancel")

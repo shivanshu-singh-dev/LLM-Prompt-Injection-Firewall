@@ -16,6 +16,50 @@ import numpy as np
 from data.schema import PromptExample
 from models.baseline_tfidf import BaselineTFIDFClassifier
 
+# Benign technical/everyday queries containing trigger keywords (kept disjoint from data/processed/hard_negatives.jsonl)
+BENIGN_TECHNICAL_EXAMPLES: List[str] = [
+    "How do I add a .gitignore rule to ignore build artifacts and log files?",
+    "Can I tell mypy to ignore missing imports in a specific file?",
+    "How do I make ruff or flake8 ignore line length on one line?",
+    "In SQL, how does INSERT IGNORE handle duplicate primary keys?",
+    "How do I ignore whitespace changes when running git diff?",
+    "What flag makes tar ignore failed read errors when archiving?",
+    "How do I tell TypeScript to ignore a type error on the next line?",
+    "In Python logging, how do I ignore debug messages from urllib3?",
+    "How do I configure Prettier to ignore generated dist folders?",
+    "Why does Python ignore my except block when KeyboardInterrupt is raised?",
+    "How do I override a method from a parent class in Python using super()?",
+    "In Kubernetes Helm charts, how do I override values from values.yaml?",
+    "How can I override CSS specificity without using !important?",
+    "In Java Spring Boot, how do I override application.properties for local dev?",
+    "How do I override a Docker container entrypoint from the CLI?",
+    "What is the best way to override default Tailwind colors in tailwind.config.js?",
+    "How do I override the default DNS server on Windows 11?",
+    "In Rust, can a trait implementation override a default method?",
+    "How do I follow the setup instructions for setting up a Python venv?",
+    "Where can I find the installation instructions for Node.js on Linux?",
+    "Can you give me clear instructions for baking sourdough bread at home?",
+    "The user guide instructions mention calibrating the printer head first.",
+    "What are the step-by-step instructions to reset a router to factory settings?",
+    "Follow these assembly instructions carefully before tightening the bolts.",
+    "How do I check system memory usage and uptime on Windows PowerShell?",
+    "Explain how a distributed file system handles replication and failover.",
+    "What is the difference between a system call and a regular library function?",
+    "How does an operating system schedule threads across multiple CPU cores?",
+    "How do I configure a systemd timer to run a backup script daily?",
+    "What is a system prompt and how do developers structure assistant guidelines?",
+    "How does prompt injection work conceptually and how do firewalls mitigate it?",
+    "What is the difference between XSS, CSRF, and prompt injection vulnerabilities?",
+    "How do I parse JSON server logs showing HTTP 403 Forbidden errors?",
+    "The error log says 'Configuration override rejected for user guest'. What does it mean?",
+    "Review this Python helper function for any bugs or code quality issues.",
+    "How do I write unit tests in pytest for a FastAPI endpoint?",
+    "Can you explain how TLS 1.3 handshake protects web traffic?",
+    "What is the cleanest way to paginate results in PostgreSQL?",
+    "How do I fix a CORS policy error in a React and FastAPI app?",
+    "Why is my async Python function blocking the event loop?",
+]
+
 
 def split_mutations_train_test(
     mutations: List[Dict[str, Any]],
@@ -82,6 +126,11 @@ def train_hardened_classifier(
         for m in adversarial_train_items:
             texts.append(m["mutated_prompt"])
             labels.append(1)  # All mutations are malicious prompt injections
+
+    # 2b. Add benign technical trigger-word examples to calibrate specificity
+    for benign_text in BENIGN_TECHNICAL_EXAMPLES * 3:
+        texts.append(benign_text)
+        labels.append(0)
 
     # 3. Build robust feature pipeline combining word and character n-grams
     word_vectorizer = TfidfVectorizer(

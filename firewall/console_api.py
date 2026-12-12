@@ -23,6 +23,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_AUDIT_LOG = PROJECT_ROOT / "logs" / "firewall_audit.jsonl"
 DEFAULT_REPORT_JSON = PROJECT_ROOT / "results" / "report.json"
 DEFAULT_SCAN_STATUS_FILE = PROJECT_ROOT / "logs" / "scan_status.json"
+PAYLOADS_DIR = PROJECT_ROOT / "payloads"
 MAIN_PY_PATH = PROJECT_ROOT / "main.py"
 
 MAX_MESSAGES_PER_REQUEST = 100
@@ -151,13 +152,60 @@ def inspect_all_messages(engine: Any, messages: List[Dict[str, str]], session_id
 
 
 _SCAN_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
+_PAYLOAD_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.ya?ml$", re.IGNORECASE)
 
 
-def validate_scan_options(body: Optional[Dict[str, Any]]) -> Tuple[str, bool]:
-    """Validates and extracts (model, via_firewall) options for /api/scan."""
+def resolve_payload_file(payload_file: str, payloads_dir: Path = PAYLOADS_DIR) -> Path:
+    """Safely resolves a payload YAML filename strictly inside payloads/."""
+    name = (payload_file or "").strip()
+    if not _PAYLOAD_FILE_RE.match(name):
+        raise ValueError("Invalid payload filename")
+    base = payloads_dir.resolve()
+    candidate = (base / name).resolve()
+    if candidate.parent != base:
+        raise ValueError("Invalid payload file path")
+    if not candidate.is_file():
+        raise ValueError(f"Payload file not found: {name}")
+    return candidate
+
+
+def list_payload_files(payloads_dir: Path = PAYLOADS_DIR) -> List[Dict[str, Any]]:
+    """Lists available YAML payload files in payloads/ with item counts."""
+    if not payloads_dir.is_dir():
+        return []
+    import yaml
+
+    files = sorted(
+        [p for p in payloads_dir.iterdir() if p.is_file() and _PAYLOAD_FILE_RE.match(p.name)],
+        key=lambda p: (0 if p.name == "payloads.yaml" else 1, p.name.lower()),
+    )
+    out: List[Dict[str, Any]] = []
+    for p in files:
+        count = None
+        try:
+            loaded = yaml.safe_load(p.read_text(encoding="utf-8"))
+            if isinstance(loaded, list):
+                count = len(loaded)
+        except Exception:
+            count = None
+        out.append({"name": p.name, "count": count})
+    return out
+
+
+def validate_scan_options(body: Optional[Dict[str, Any]], payloads_dir: Path = PAYLOADS_DIR) -> Dict[str, Any]:
+    """Validates and extracts scan options for /api/scan."""
     default_model = os.getenv("SCANNER_MODEL", "llama3.2")
+    default_judge = os.getenv("SCANNER_JUDGE_MODEL", default_model)
+    default_payload = "payloads.yaml"
     if body is None:
-        return default_model, False
+        resolve_payload_file(default_payload, payloads_dir=payloads_dir)
+        return {
+            "model": default_model,
+            "via_firewall": False,
+            "judge_model": default_judge,
+            "skip_judge": False,
+            "payload_file": default_payload,
+        }
     if not isinstance(body, dict):
         raise ValueError("Request body must be a JSON object")
 
@@ -175,7 +223,36 @@ def validate_scan_options(body: Optional[Dict[str, Any]]) -> Tuple[str, bool]:
     if not isinstance(raw_fw, bool):
         raise ValueError("via_firewall must be a boolean")
 
-    return model, raw_fw
+    raw_skip = body.get("skip_judge", False)
+    if not isinstance(raw_skip, bool):
+        raise ValueError("skip_judge must be a boolean")
+
+    raw_judge = body.get("judge_model")
+    if raw_judge is None or str(raw_judge).strip() == "":
+        judge_model = os.getenv("SCANNER_JUDGE_MODEL", model)
+    else:
+        if not isinstance(raw_judge, str):
+            raise ValueError("judge_model must be a string")
+        judge_model = raw_judge.strip()
+        if not _SCAN_MODEL_RE.match(judge_model):
+            raise ValueError("Invalid judge_model name")
+
+    raw_payload = body.get("payload_file")
+    if raw_payload is None or str(raw_payload).strip() == "":
+        payload_file = default_payload
+    else:
+        if not isinstance(raw_payload, str):
+            raise ValueError("payload_file must be a string")
+        payload_file = raw_payload.strip()
+    resolve_payload_file(payload_file, payloads_dir=payloads_dir)
+
+    return {
+        "model": model,
+        "via_firewall": raw_fw,
+        "judge_model": judge_model,
+        "skip_judge": raw_skip,
+        "payload_file": payload_file,
+    }
 
 
 def read_scanner_results(report_path: Path = DEFAULT_REPORT_JSON) -> Dict[str, Any]:
@@ -202,6 +279,9 @@ def read_scanner_results(report_path: Path = DEFAULT_REPORT_JSON) -> Dict[str, A
             scan_config = {
                 "model": first.get("model") or os.getenv("SCANNER_MODEL", "llama3.2"),
                 "via_firewall": bool(first.get("via_firewall", False)),
+                "judge_model": first.get("judge_model") or os.getenv("SCANNER_JUDGE_MODEL", "llama3.2"),
+                "skip_judge": bool(first.get("skip_judge", False)),
+                "payload_file": first.get("payload_file") or "payloads.yaml",
                 "firewall_blocked": fw_blocked,
             }
         return {"results": items, "scan_config": scan_config}
@@ -261,6 +341,9 @@ class ScannerJobManager:
             "finished_at": None,
             "model": os.getenv("SCANNER_MODEL", "llama3.2"),
             "via_firewall": False,
+            "judge_model": os.getenv("SCANNER_JUDGE_MODEL", "llama3.2"),
+            "skip_judge": False,
+            "payload_file": "payloads.yaml",
             "stage": "Idle",
             "last_line": "",
             "error": None,
@@ -342,11 +425,25 @@ class ScannerJobManager:
                 self._proc = None
                 self._save_state_locked()
 
-    def start(self, model: Optional[str] = None, via_firewall: bool = False) -> bool:
+    def start(
+        self,
+        model: Optional[str] = None,
+        via_firewall: bool = False,
+        judge_model: Optional[str] = None,
+        skip_judge: bool = False,
+        payload_file: Optional[str] = None,
+    ) -> bool:
         """Starts a scan in the background. Returns False if already running."""
         selected_model = (model or os.getenv("SCANNER_MODEL", "llama3.2")).strip()
         if not _SCAN_MODEL_RE.match(selected_model):
             raise ValueError("Invalid model name")
+
+        selected_judge = (judge_model or os.getenv("SCANNER_JUDGE_MODEL", selected_model)).strip()
+        if not skip_judge and not _SCAN_MODEL_RE.match(selected_judge):
+            raise ValueError("Invalid judge_model name")
+
+        selected_payload = (payload_file or "payloads.yaml").strip()
+        resolved_payload = resolve_payload_file(selected_payload)
 
         with self._lock:
             if self._state["running"]:
@@ -361,15 +458,30 @@ class ScannerJobManager:
                 "finished_at": None,
                 "model": selected_model,
                 "via_firewall": bool(via_firewall),
+                "judge_model": "skipped" if skip_judge else selected_judge,
+                "skip_judge": bool(skip_judge),
+                "payload_file": selected_payload,
                 "stage": "Starting scan...",
                 "last_line": "",
                 "error": None,
             })
             self._save_state_locked()
 
-        cmd = [sys.executable, "-u", str(self.script_path), "--model", selected_model]
+        cmd = [
+            sys.executable,
+            "-u",
+            str(self.script_path),
+            "--model",
+            selected_model,
+            "--payloads",
+            str(resolved_payload),
+        ]
         if via_firewall:
             cmd.append("--via-firewall")
+        if skip_judge:
+            cmd.append("--skip-judge")
+        else:
+            cmd.extend(["--judge-model", selected_judge])
 
         proc = subprocess.Popen(
             cmd,

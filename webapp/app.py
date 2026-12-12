@@ -19,6 +19,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from firewall.console_api import (
     ScannerJobManager,
     inspect_all_messages,
+    list_payload_files,
     read_audit_logs,
     read_scanner_results,
     summarize_audit_logs,
@@ -277,16 +278,28 @@ def get_results():
     return jsonify(read_scanner_results())
 
 
+@app.route("/api/payloads")
+def get_payloads():
+    return jsonify({"payloads": list_payload_files()})
+
+
 @app.route("/api/scan", methods=["POST"])
 def start_scan():
     body = request.get_json(silent=True)
     try:
-        model, via_firewall = validate_scan_options(body)
+        opts = validate_scan_options(body)
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
-    if not scanner_manager.start(model=model, via_firewall=via_firewall):
+    if not scanner_manager.start(**opts):
         return jsonify({"error": "A scan is already in progress"}), 409
-    return jsonify({"status": "Scan started", "model": model, "via_firewall": via_firewall}), 202
+    return jsonify({
+        "status": "Scan started",
+        "model": opts["model"],
+        "via_firewall": opts["via_firewall"],
+        "judge_model": "skipped" if opts["skip_judge"] else opts["judge_model"],
+        "skip_judge": opts["skip_judge"],
+        "payload_file": opts["payload_file"],
+    }), 202
 
 
 @app.route("/api/scan/cancel", methods=["POST"])
